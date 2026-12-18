@@ -41,6 +41,7 @@ impl SynapseService {
             free_disk_space_bytes: 0,
             timestamp_ms: 0,
             dht_nodes: 0,
+            total_disk_space_bytes: 0,
         };
 
         Self {
@@ -285,6 +286,12 @@ impl SynapseService {
                 .first_last_piece_priority
                 .load(std::sync::atomic::Ordering::Relaxed);
 
+            new_summary.seconds_seeding = Some(
+                handle
+                    .seeding_secs
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            );
+
             new_summary.tracker_hosts = match (&existing, refresh_hosts) {
                 (Some(old), false) => old.tracker_hosts.clone(),
                 _ => {
@@ -348,7 +355,7 @@ impl SynapseService {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as i64;
-        let free_space = engine.free_disk_space_bytes_async().await;
+        let (free_space, total_space) = engine.disk_space_async().await;
         let dht_nodes = engine.dht_node_count_fast() as u32;
         self.update_stats(SessionStatsUpdate {
             rate_download: m.download_rate,
@@ -361,6 +368,7 @@ impl SynapseService {
             free_disk_space_bytes: free_space,
             timestamp_ms: now_ms,
             dht_nodes,
+            total_disk_space_bytes: total_space,
         });
     }
 }
@@ -400,6 +408,7 @@ fn swarm_stats_to_summary(s: &synapse_engine::SwarmStats) -> TorrentSummary {
         seed_time_limit_secs: None,
         super_seeding: false,
         first_last_piece_priority: false,
+        seconds_seeding: None,
     }
 }
 
@@ -472,6 +481,8 @@ fn summary_metadata_changed(old: &TorrentSummary, new: &TorrentSummary) -> bool 
         || old.seed_time_limit_secs != new.seed_time_limit_secs
         || old.super_seeding != new.super_seeding
         || old.first_last_piece_priority != new.first_last_piece_priority
+        // It changes constantly while seeding, so only re-send it once an hour.
+        || old.seconds_seeding.map(|s| s / 3600) != new.seconds_seeding.map(|s| s / 3600)
 }
 
 /// `None` when nothing actually changed — callers use this to avoid emitting a no-op delta
@@ -1118,6 +1129,7 @@ impl SynapseControl for SynapseService {
             seed_time_limit_secs: None,
             super_seeding: false,
             first_last_piece_priority: false,
+            seconds_seeding: None,
         };
 
         self.upsert_torrent(summary);
@@ -1368,7 +1380,7 @@ impl SynapseControl for SynapseService {
         self.verify_auth(&request)?;
         if let Some(ref engine) = self.swarm_engine {
             let m = engine.global_metrics();
-            let free_space = engine.free_disk_space_bytes_async().await;
+            let (free_space, total_space) = engine.disk_space_async().await;
             let dht_nodes = engine.dht_node_count_fast() as u32;
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -1385,6 +1397,7 @@ impl SynapseControl for SynapseService {
                 free_disk_space_bytes: free_space,
                 timestamp_ms: now_ms,
                 dht_nodes,
+                total_disk_space_bytes: total_space,
             }));
         }
         let stats = *self.session_stats.read();

@@ -116,6 +116,12 @@ fn verify_resume_bitfield(
     dropped
 }
 
+/// `(directory, read at, (available, total) bytes)`.
+type CachedDiskSpace = (PathBuf, Instant, (u64, u64));
+
+/// How much unsaved seeding time makes an otherwise unchanged torrent worth saving again.
+const SEEDING_TIME_FLUSH_SECS: u64 = 3600;
+
 /// How long a newly started download counts against the active-download limit even though its
 /// throughput is still below the "slow" threshold (libtorrent's `auto_manage_startup`).
 const AUTO_MANAGE_STARTUP: Duration = Duration::from_secs(120);
@@ -534,6 +540,9 @@ pub struct SwarmResumeOptions {
     pub download_limit_bytes: u64,
     /// Per-torrent upload rate limit in bytes/sec (0 = unlimited), set through the API.
     pub upload_limit_bytes: u64,
+    /// Time spent seeding so far. `None` means it was never recorded, in which case a complete
+    /// torrent starts from the time since it was added.
+    pub seeding_secs: Option<u64>,
 }
 
 /// Which way to move torrents in the download queue.
@@ -643,6 +652,10 @@ pub struct TorrentHandle {
     pub last_flushed_downloaded: Arc<AtomicU64>,
     /// Last `uploaded_bytes` value persisted to `SessionStore`.
     pub last_flushed_uploaded: Arc<AtomicU64>,
+    /// Total seconds spent in the seeding state, advanced by `accrue_seeding_time`.
+    pub seeding_secs: Arc<AtomicU64>,
+    /// Last `seeding_secs` value persisted to `SessionStore`.
+    pub last_flushed_seeding_secs: Arc<AtomicU64>,
     /// Incrementally maintained missing bytes across wanted files for O(1) announce `left`.
     pub missing_wanted_bytes: Arc<AtomicU64>,
     /// If `incomplete_dir_enabled` routed this torrent into a staging directory, holds the
@@ -807,7 +820,8 @@ pub struct SwarmEngine {
     signature_policy: Arc<RwLock<SignaturePolicy>>,
     pub search_manager: Arc<crate::search::SearchManager>,
     pub(crate) update_manager: Arc<crate::update::UpdateManager>,
-    free_disk_cache: Arc<parking_lot::Mutex<Option<(PathBuf, Instant, u64)>>>,
+    disk_space_cache: Arc<parking_lot::Mutex<Option<CachedDiskSpace>>>,
+    seeding_accrued_at: Arc<parking_lot::Mutex<Instant>>,
     free_disk_refreshing: Arc<AtomicBool>,
     dht_concurrency_notify: Arc<tokio::sync::Notify>,
     local_webseed_resolver: Arc<RwLock<Option<Arc<crate::local_webseed::LocalWebSeedResolver>>>>,
@@ -916,7 +930,8 @@ impl SwarmEngine {
             signature_policy: Arc::new(RwLock::new(SignaturePolicy::default())),
             search_manager: Arc::new(crate::search::SearchManager::default()),
             update_manager: Arc::new(crate::update::UpdateManager::default()),
-            free_disk_cache: Arc::new(parking_lot::Mutex::new(None)),
+            disk_space_cache: Arc::new(parking_lot::Mutex::new(None)),
+            seeding_accrued_at: Arc::new(parking_lot::Mutex::new(Instant::now())),
             free_disk_refreshing: Arc::new(AtomicBool::new(false)),
             dht_concurrency_notify: Arc::new(tokio::sync::Notify::new()),
             local_webseed_resolver: Arc::new(RwLock::new(None)),
@@ -1618,6 +1633,7 @@ impl SwarmEngine {
             queue_position,
             download_limit_bytes: h.download_limit_bytes.load(Ordering::Relaxed),
             upload_limit_bytes: h.upload_limit_bytes.load(Ordering::Relaxed),
+            seeding_secs: Some(h.seeding_secs.load(Ordering::Relaxed)),
         }
     }
 
@@ -1895,6 +1911,7 @@ impl SwarmEngine {
         let dirty_worker = handle.dirty.clone();
         let last_flushed_dl_worker = handle.last_flushed_downloaded.clone();
         let last_flushed_ul_worker = handle.last_flushed_uploaded.clone();
+        let seeding_secs_worker = handle.seeding_secs.clone();
         let missing_worker = handle.missing_wanted_bytes.clone();
         let dl_set_worker = self.downloading_torrents.clone();
         let limited_seeds_worker = self.limited_seeds.clone();
@@ -1984,6 +2001,7 @@ impl SwarmEngine {
                             let s = stats_worker.read();
                             (s.uploaded_bytes, s.ratio)
                         };
+                        let seeding_secs_c = seeding_secs_worker.load(Ordering::Relaxed);
                         let dirty_c = dirty_worker.clone();
                         let dl_flush_c = last_flushed_dl_worker.clone();
                         let ul_flush_c = last_flushed_ul_worker.clone();
@@ -2018,6 +2036,7 @@ impl SwarmEngine {
                                 queue_position: None,
                                 download_limit_bytes: download_limit_c,
                                 upload_limit_bytes: upload_limit_c,
+                                seeding_secs: Some(seeding_secs_c),
                             };
                             if store.save_states_batch(&[state]).is_ok() {
                                 dl_flush_c.store(dl_bytes, Ordering::Relaxed);
@@ -2525,6 +2544,7 @@ impl SwarmEngine {
                     queue_position: None,
                     download_limit_bytes: old.download_limit_bytes.load(Ordering::Relaxed),
                     upload_limit_bytes: old.upload_limit_bytes.load(Ordering::Relaxed),
+                    seeding_secs: Some(0),
                 }),
                 final_dir,
             )
@@ -2637,6 +2657,16 @@ impl SwarmEngine {
             .unwrap_or(piece_downloaded);
         let uploaded_bytes = resume.as_ref().map(|r| r.uploaded_bytes).unwrap_or(0);
         let is_paused = resume.as_ref().map(|r| r.is_paused).unwrap_or(false);
+        let seeding_secs = match resume.as_ref() {
+            Some(r) => r.seeding_secs.unwrap_or_else(|| {
+                if initial_progress >= 1.0 {
+                    now_secs.saturating_sub(added_at).max(0) as u64
+                } else {
+                    0
+                }
+            }),
+            None => 0,
+        };
         let ratio = resume.as_ref().and_then(|r| r.ratio).unwrap_or_else(|| {
             if downloaded_bytes > 0 {
                 uploaded_bytes as f32 / downloaded_bytes as f32
@@ -2828,6 +2858,7 @@ impl SwarmEngine {
                         .map(|r| r.download_limit_bytes)
                         .unwrap_or(0),
                     upload_limit_bytes: resume.as_ref().map(|r| r.upload_limit_bytes).unwrap_or(0),
+                    seeding_secs: Some(seeding_secs),
                 };
                 let _ = store.save_states_batch(&[state]);
             }
@@ -2886,6 +2917,8 @@ impl SwarmEngine {
             dirty: Arc::new(AtomicBool::new(false)),
             last_flushed_downloaded: Arc::new(AtomicU64::new(downloaded_bytes)),
             last_flushed_uploaded: Arc::new(AtomicU64::new(uploaded_bytes)),
+            seeding_secs: Arc::new(AtomicU64::new(seeding_secs)),
+            last_flushed_seeding_secs: Arc::new(AtomicU64::new(seeding_secs)),
             missing_wanted_bytes,
             final_download_dir: Arc::new(RwLock::new(final_dir)),
         });
@@ -2961,8 +2994,44 @@ impl SwarmEngine {
         handle
     }
 
+    /// Final save before shutdown: like `flush_session`, but also writes seeding time that has
+    /// not reached the hourly mark yet.
+    pub async fn flush_session_for_shutdown(&self) {
+        self.accrue_seeding_time();
+        for entry in self.torrents.iter() {
+            let h = entry.value();
+            if h.seeding_secs.load(Ordering::Relaxed)
+                != h.last_flushed_seeding_secs.load(Ordering::Relaxed)
+            {
+                h.mark_dirty();
+            }
+        }
+        self.flush_session().await;
+    }
+
+    /// Adds the time since the previous call to every torrent that is currently seeding.
+    pub fn accrue_seeding_time(&self) {
+        let secs = {
+            let mut last = self.seeding_accrued_at.lock();
+            let secs = last.elapsed().as_secs();
+            // Advance by whole seconds only, so the remainder counts next time.
+            *last += Duration::from_secs(secs);
+            secs
+        };
+        if secs == 0 {
+            return;
+        }
+        for entry in self.torrents.iter() {
+            let handle = entry.value();
+            if handle.stats.read().state == SwarmState::Seeding {
+                handle.seeding_secs.fetch_add(secs, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Flushes dirty swarm session states to disk synchronously or during shutdown.
     pub async fn flush_session(&self) {
+        self.accrue_seeding_time();
         let Some(ref store) = self.session_store else {
             return;
         };
@@ -2976,11 +3045,19 @@ impl SwarmEngine {
             .iter()
             .filter_map(|r| {
                 let h = r.value();
-                let is_dirty = h.dirty.load(Ordering::Acquire) || {
-                    let s = h.stats.read();
-                    s.downloaded_bytes != h.last_flushed_downloaded.load(Ordering::Relaxed)
-                        || s.uploaded_bytes != h.last_flushed_uploaded.load(Ordering::Relaxed)
-                };
+                let is_dirty = h.dirty.load(Ordering::Acquire)
+                    || {
+                        let s = h.stats.read();
+                        s.downloaded_bytes != h.last_flushed_downloaded.load(Ordering::Relaxed)
+                            || s.uploaded_bytes != h.last_flushed_uploaded.load(Ordering::Relaxed)
+                    }
+                    || {
+                        // Seeding time always moves, so save it hourly rather than on every flush.
+                        h.seeding_secs
+                            .load(Ordering::Relaxed)
+                            .saturating_sub(h.last_flushed_seeding_secs.load(Ordering::Relaxed))
+                            >= SEEDING_TIME_FLUSH_SECS
+                    };
                 if is_dirty {
                     Some(h.clone())
                 } else {
@@ -3000,8 +3077,9 @@ impl SwarmEngine {
             let state = Self::snapshot_handle_state(&h, positions.get(&h.info.hash).copied());
             let dl = state.downloaded_bytes;
             let ul = state.uploaded_bytes;
+            let seeding = state.seeding_secs.unwrap_or(0);
             snapshots.push(state);
-            flushed_meta.push((h, dl, ul));
+            flushed_meta.push((h, dl, ul, seeding));
         }
 
         let flush_start = Instant::now();
@@ -3017,13 +3095,15 @@ impl SwarmEngine {
             .store(flush_start.elapsed().as_millis() as u64, Ordering::Relaxed);
         match res {
             Ok(Ok(())) => {
-                for (h, dl, ul) in flushed_meta {
+                for (h, dl, ul, seeding) in flushed_meta {
                     h.last_flushed_downloaded.store(dl, Ordering::Relaxed);
                     h.last_flushed_uploaded.store(ul, Ordering::Relaxed);
+                    h.last_flushed_seeding_secs
+                        .store(seeding, Ordering::Relaxed);
                 }
             }
             _ => {
-                for (h, _, _) in flushed_meta {
+                for (h, _, _, _) in flushed_meta {
                     h.dirty.store(true, Ordering::Release);
                 }
             }
@@ -3885,12 +3965,12 @@ impl SwarmEngine {
                 self.0.store(false, Ordering::Release);
             }
         }
-        let cache = self.free_disk_cache.clone();
+        let cache = self.disk_space_cache.clone();
         let flag = ResetFlag(self.free_disk_refreshing.clone());
         handle.spawn_blocking(move || {
             let _guard = flag;
-            let bytes = crate::fs::get_available_disk_space(&download_dir);
-            *cache.lock() = Some((download_dir, Instant::now(), bytes));
+            let space = crate::fs::disk_space(&download_dir);
+            *cache.lock() = Some((download_dir, Instant::now(), space));
         });
     }
 
@@ -3899,41 +3979,45 @@ impl SwarmEngine {
     pub fn free_disk_space_bytes(&self) -> u64 {
         const FREE_DISK_CACHE_TTL: Duration = Duration::from_secs(5);
         let download_dir = self.settings.read().download_dir.clone();
-        if let Some((ref cached_dir, cached_at, cached_bytes)) = *self.free_disk_cache.lock() {
+        if let Some((ref cached_dir, cached_at, cached)) = *self.disk_space_cache.lock() {
             if cached_dir == &download_dir {
                 if cached_at.elapsed() < FREE_DISK_CACHE_TTL {
-                    return cached_bytes;
+                    return cached.0;
                 }
                 if tokio::runtime::Handle::try_current().is_ok() {
                     self.trigger_free_disk_refresh(download_dir);
-                    return cached_bytes;
+                    return cached.0;
                 }
             }
         }
-        let bytes = crate::fs::get_available_disk_space(&download_dir);
-        *self.free_disk_cache.lock() = Some((download_dir, Instant::now(), bytes));
-        bytes
+        let space = crate::fs::disk_space(&download_dir);
+        *self.disk_space_cache.lock() = Some((download_dir, Instant::now(), space));
+        space.0
     }
 
     /// Non-blocking async variant of `free_disk_space_bytes` that offloads cache misses to `spawn_blocking`.
     pub async fn free_disk_space_bytes_async(&self) -> u64 {
+        self.disk_space_async().await.0
+    }
+
+    /// `(available, total)` bytes on the filesystem backing the configured `download_dir`.
+    pub async fn disk_space_async(&self) -> (u64, u64) {
         const FREE_DISK_CACHE_TTL: Duration = Duration::from_secs(5);
         let download_dir = self.settings.read().download_dir.clone();
-        if let Some((ref cached_dir, cached_at, cached_bytes)) = *self.free_disk_cache.lock() {
+        if let Some((ref cached_dir, cached_at, cached)) = *self.disk_space_cache.lock() {
             if cached_dir == &download_dir {
                 if cached_at.elapsed() >= FREE_DISK_CACHE_TTL {
                     self.trigger_free_disk_refresh(download_dir);
                 }
-                return cached_bytes;
+                return cached;
             }
         }
         let dir_for_stat = download_dir.clone();
-        let bytes =
-            tokio::task::spawn_blocking(move || crate::fs::get_available_disk_space(&dir_for_stat))
-                .await
-                .unwrap_or(0);
-        *self.free_disk_cache.lock() = Some((download_dir, Instant::now(), bytes));
-        bytes
+        let space = tokio::task::spawn_blocking(move || crate::fs::disk_space(&dir_for_stat))
+            .await
+            .unwrap_or((0, 0));
+        *self.disk_space_cache.lock() = Some((download_dir, Instant::now(), space));
+        space
     }
 
     /// Returns the available disk space in bytes for a specific target path.
@@ -4618,6 +4702,7 @@ impl SwarmEngine {
                         queue_position: state.queue_position,
                         download_limit_bytes: state.download_limit_bytes,
                         upload_limit_bytes: state.upload_limit_bytes,
+                        seeding_secs: state.seeding_secs,
                     };
                     self.add_torrent_with_resume(
                         Arc::new(info),
@@ -6114,6 +6199,66 @@ mod batch1_scale_tests {
         assert_eq!(cold_handle.stats.read().tier, SwarmTier::Cold);
         assert_eq!(cold_handle.piece_availability.read().capacity(), 0);
         assert_eq!(cold_handle.piece_availability_snapshot(), vec![0; 4]);
+    }
+
+    #[tokio::test]
+    async fn seeding_time_accrues_only_while_seeding_and_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let sess_dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::session::SessionStore::new(sess_dir.path()).unwrap());
+        let disk = Arc::new(diskio::DiskEngine::new_blocking(16 * 1024 * 1024));
+        let engine =
+            Arc::new(SwarmEngine::new(disk.clone(), [0x54; 20]).with_session_store(store.clone()));
+        let rewind = |secs| *engine.seeding_accrued_at.lock() -= Duration::from_secs(secs);
+
+        let add = |name: &str, complete: bool| {
+            let info = make_multi_piece_info(name, 2);
+            let mut have = Bitfield::new(2);
+            if complete {
+                have.set(0);
+                have.set(1);
+            }
+            engine.add_torrent(info, dir.path().to_path_buf(), Some(&have))
+        };
+        let seed = add("seed", true);
+        let leech = add("leech", false);
+        assert_eq!(seed.stats.read().state, SwarmState::Seeding);
+
+        rewind(600);
+        engine.accrue_seeding_time();
+        assert_eq!(seed.seeding_secs.load(Ordering::Relaxed), 600);
+        assert_eq!(leech.seeding_secs.load(Ordering::Relaxed), 0);
+
+        // Too little to be worth a write on its own, then past the hourly mark.
+        let saved = || {
+            let state = store.load_torrent(&hex::encode(seed.info.hash)).unwrap();
+            state.unwrap().seeding_secs
+        };
+        engine.flush_session().await;
+        assert_eq!(saved(), Some(0));
+        rewind(SEEDING_TIME_FLUSH_SECS);
+        engine.flush_session().await;
+        assert_eq!(saved(), Some(600 + SEEDING_TIME_FLUSH_SECS));
+
+        // Paused time does not count.
+        assert!(engine.transition_to_cold(&seed.info.hash));
+        rewind(600);
+        engine.flush_session().await;
+        assert_eq!(saved(), Some(600 + SEEDING_TIME_FLUSH_SECS));
+
+        // Shutting down saves what is left, however little.
+        assert!(engine.transition_to_hot(&seed.info.hash));
+        rewind(60);
+        engine.flush_session_for_shutdown().await;
+        assert_eq!(saved(), Some(660 + SEEDING_TIME_FLUSH_SECS));
+
+        let restarted = Arc::new(SwarmEngine::new(disk, [0x55; 20]).with_session_store(store));
+        restarted.restore_session().unwrap();
+        let restored = restarted.get_torrent(&seed.info.hash).unwrap();
+        assert_eq!(
+            restored.seeding_secs.load(Ordering::Relaxed),
+            660 + SEEDING_TIME_FLUSH_SECS
+        );
     }
 
     #[tokio::test]

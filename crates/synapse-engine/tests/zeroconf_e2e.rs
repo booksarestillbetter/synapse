@@ -55,6 +55,12 @@ async fn engine(peer_id: u8, info: Info, dir: &std::path::Path) -> (Arc<SwarmEng
     (e, hash)
 }
 
+/// Peers learned through local discovery so far. Unlike the candidate queue, which the dialer
+/// empties within half a second, this never goes back down.
+fn discovered(e: &SwarmEngine, hash: &[u8; 20]) -> u64 {
+    e.swarm_discovery_stats(hash).discovered_from_lsd
+}
+
 fn free_udp_addr() -> SocketAddr {
     let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     s.local_addr().unwrap()
@@ -87,7 +93,7 @@ async fn two_engines_sharing_a_torrent_discover_each_other() {
 
     let mut found = false;
     for _ in 0..100 {
-        if a.candidate_peers_count(&hash) > 0 && b.candidate_peers_count(&hash) > 0 {
+        if discovered(&a, &hash) > 0 && discovered(&b, &hash) > 0 {
             found = true;
             break;
         }
@@ -122,6 +128,6 @@ async fn a_private_torrent_is_neither_advertised_nor_learned() {
     let _ta = a.clone().start_zeroconf(addr_a).await.unwrap();
     let _tb = b.clone().start_zeroconf(addr_b).await.unwrap();
     tokio::time::sleep(Duration::from_millis(1200)).await;
-    assert_eq!(a.candidate_peers_count(&hash), 0);
-    assert_eq!(b.candidate_peers_count(&hash), 0);
+    assert_eq!(discovered(&a, &hash), 0);
+    assert_eq!(discovered(&b, &hash), 0);
 }

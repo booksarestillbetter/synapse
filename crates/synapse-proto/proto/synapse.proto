@@ -209,6 +209,8 @@ message SessionStatsUpdate {
   uint64 free_disk_space_bytes = 8;
   int64 timestamp_ms = 9;
   uint32 dht_nodes = 10;
+  // Total size of the filesystem free_disk_space_bytes refers to; 0 when unknown.
+  uint64 total_disk_space_bytes = 11;
 }
 
 message TorrentSummary {
@@ -245,6 +247,9 @@ message TorrentSummary {
   optional uint64 seed_time_limit_secs = 22;
   bool super_seeding = 23;
   bool first_last_piece_priority = 24;
+  // Total time spent seeding; absent from daemons that do not track it. Refreshed about once
+  // an hour by re-sending the torrent as an "added" event, not by TorrentDelta.
+  optional uint64 seconds_seeding = 25;
 }
 
 message TorrentDelta {

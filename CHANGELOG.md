@@ -3,6 +3,13 @@
 All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.2.38] - 2026-12-16
+
+### Added
+
+- **Seeding time per torrent (`synapse-engine`, `synapse-rpc`).** The engine now counts the time each torrent actually spends seeding, saves it with the session, and reports it as `TorrentSummary.seconds_seeding`. It is saved hourly, on shutdown, and whenever the torrent is saved for another reason. Complete torrents from earlier sessions start from the time since they were added; session files stay readable by older versions.
+- **`SessionStatsUpdate.total_disk_space_bytes`** reports the size of the download filesystem next to its free space, so a manager can tell when several daemons share one drive.
+
 ## [2.2.37] - 2026-11-28
 
 ### Fixed

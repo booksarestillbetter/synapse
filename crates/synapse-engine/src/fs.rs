@@ -71,11 +71,16 @@ pub fn verify_no_symlinks_under(base: &Path, rel: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Queries the available disk space in bytes for unprivileged users on the filesystem
+/// Available disk space in bytes on the filesystem containing `path`; see [`disk_space`].
+pub fn get_available_disk_space(path: &Path) -> u64 {
+    disk_space(path).0
+}
+
+/// Queries `(available, total)` disk space in bytes for unprivileged users on the filesystem
 /// containing `path`. If `path` does not exist, it traverses upward to find the nearest
 /// existing ancestor directory.
 #[allow(clippy::unnecessary_cast)]
-pub fn get_available_disk_space(path: &Path) -> u64 {
+pub fn disk_space(path: &Path) -> (u64, u64) {
     #[cfg(unix)]
     {
         use std::ffi::CString;
@@ -101,7 +106,7 @@ pub fn get_available_disk_space(path: &Path) -> u64 {
 
         let c_path = match CString::new(target.as_os_str().as_bytes()) {
             Ok(p) => p,
-            Err(_) => return 0,
+            Err(_) => return (0, 0),
         };
 
         unsafe {
@@ -112,15 +117,18 @@ pub fn get_available_disk_space(path: &Path) -> u64 {
                 } else {
                     stat.f_bsize as u64
                 };
-                (stat.f_bavail as u64).saturating_mul(fragment_size)
+                (
+                    (stat.f_bavail as u64).saturating_mul(fragment_size),
+                    (stat.f_blocks as u64).saturating_mul(fragment_size),
+                )
             } else {
-                0
+                (0, 0)
             }
         }
     }
     #[cfg(not(unix))]
     {
-        0
+        (0, 0)
     }
 }
 

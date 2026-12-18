@@ -67,6 +67,9 @@ pub struct TorrentSessionState {
     /// Per-torrent upload rate limit in bytes/sec (0 = unlimited), set through the API.
     #[serde(default)]
     pub upload_limit_bytes: u64,
+    /// Total time spent seeding, in seconds. `None` in records saved before this was tracked.
+    #[serde(default)]
+    pub seeding_secs: Option<u64>,
 }
 
 impl TorrentSessionState {
@@ -249,6 +252,13 @@ fn encode_compact_state(hash: &[u8; 20], state: &TorrentSessionState) -> Vec<u8>
     }
     out.extend_from_slice(&state.download_limit_bytes.to_le_bytes());
     out.extend_from_slice(&state.upload_limit_bytes.to_le_bytes());
+    match state.seeding_secs {
+        Some(v) => {
+            out.push(1);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        None => out.push(0),
+    }
     out
 }
 
@@ -323,6 +333,16 @@ fn decode_compact_state(data: &[u8]) -> std::io::Result<TorrentSessionState> {
     };
     let download_limit_bytes = read_u64(data, &mut pos)?;
     let upload_limit_bytes = read_u64(data, &mut pos)?;
+    // Records written before this field existed simply end here.
+    let seeding_secs = if pos == data.len() {
+        None
+    } else {
+        match read_u8(data, &mut pos)? {
+            0 => None,
+            1 => Some(read_u64(data, &mut pos)?),
+            _ => return Err(invalid_state("invalid seeding_secs tag")),
+        }
+    };
 
     Ok(TorrentSessionState {
         info_hash_hex,
@@ -350,6 +370,7 @@ fn decode_compact_state(data: &[u8]) -> std::io::Result<TorrentSessionState> {
         queue_position,
         download_limit_bytes,
         upload_limit_bytes,
+        seeding_secs,
     })
 }
 
@@ -941,6 +962,7 @@ mod tests {
             queue_position: Some(7),
             download_limit_bytes: 50_000,
             upload_limit_bytes: 25_000,
+            seeding_secs: Some(86_400),
         };
         store
             .save_states_batch(std::slice::from_ref(&state))
@@ -970,6 +992,13 @@ mod tests {
         assert_eq!(loaded.queue_position, state.queue_position);
         assert_eq!(loaded.download_limit_bytes, state.download_limit_bytes);
         assert_eq!(loaded.upload_limit_bytes, state.upload_limit_bytes);
+        assert_eq!(loaded.seeding_secs, state.seeding_secs);
+
+        // A record from before seeding time was saved has nothing after the upload limit.
+        let encoded = encode_compact_state(&hash, &state);
+        let older = decode_compact_state(&encoded[..encoded.len() - 9]).unwrap();
+        assert_eq!(older.seeding_secs, None);
+        assert_eq!(older.upload_limit_bytes, state.upload_limit_bytes);
         assert_eq!(loaded.raw_bencode_hex, Some(hex::encode(raw_bencode)));
 
         let entries = store.load_all_entries().unwrap();

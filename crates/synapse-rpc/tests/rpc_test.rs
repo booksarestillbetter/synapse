@@ -43,6 +43,7 @@ async fn test_grpc_subscribe_torrents_and_delta_streaming() {
             seed_time_limit_secs: None,
             super_seeding: false,
             first_last_piece_priority: false,
+            seconds_seeding: None,
         };
         service.upsert_torrent(summary);
     }

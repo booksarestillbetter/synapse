@@ -66,7 +66,8 @@ async fn an_ipv6_lsd_announcement_yields_a_candidate_peer() {
     for _ in 0..10 {
         let _ = sock.send_to(packet.as_bytes(), "[::1]:6771").await;
         for _ in 0..10 {
-            if engine.candidate_peers_count(&hash) > 0 {
+            // Not the candidate queue: the dialer empties that within half a second.
+            if engine.swarm_discovery_stats(&hash).discovered_from_lsd > 0 {
                 found = true;
                 break;
             }

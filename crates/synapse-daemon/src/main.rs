@@ -1318,7 +1318,7 @@ async fn main() -> std::process::ExitCode {
         "Shutting down: stopping torrent actors, flushing durable state, and notifying trackers..."
     );
     swarm.shutdown();
-    swarm.flush_session().await;
+    swarm.flush_session_for_shutdown().await;
     swarm.persist_dht_state().await;
 
     let net_teardown = async {
