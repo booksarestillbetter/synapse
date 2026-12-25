@@ -23,6 +23,9 @@
 # One of: "error", "warn", "info", "debug", "trace". Default: "info"
 log_level = "info"
 
+# Worker threads: one per core, up to 8. To change that, set the SYNAPSE_WORKER_THREADS
+# environment variable (there is no setting for it here).
+
 [logging]
 # Same values as top-level log_level above.
 level = "info"

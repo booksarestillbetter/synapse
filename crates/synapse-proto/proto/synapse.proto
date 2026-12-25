@@ -258,6 +258,8 @@ message TorrentSummary {
   // Total time spent seeding; absent from daemons that do not track it. Refreshed about once
   // an hour by re-sending the torrent as an "added" event, not by TorrentDelta.
   optional uint64 seconds_seeding = 25;
+  // Bytes sent to peers over the torrent's lifetime; absent from daemons before 2.4.2.
+  optional uint64 uploaded_bytes = 26;
 }
 
 message TorrentDelta {
@@ -272,6 +274,7 @@ message TorrentDelta {
   optional float ratio = 9;
   optional string error_message = 10;
   optional uint32 queue_position = 11;
+  optional uint64 uploaded_bytes = 12;
 }
 
 message TorrentSnapshotChunk {

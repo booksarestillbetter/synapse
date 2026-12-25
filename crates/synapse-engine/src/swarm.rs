@@ -2708,7 +2708,7 @@ impl SwarmEngine {
             }),
             None => 0,
         };
-        let ratio = resume.as_ref().and_then(|r| r.ratio).unwrap_or_else(|| {
+        let ratio = resume.as_ref().and_then(|r| r.ratio).unwrap_or({
             if downloaded_bytes > 0 {
                 uploaded_bytes as f32 / downloaded_bytes as f32
             } else if total_size > 0 && uploaded_bytes > 0 {

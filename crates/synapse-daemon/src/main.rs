@@ -264,8 +264,49 @@ fn print_migration_report<T: migrate::MigratedTorrent>(
     std::process::ExitCode::SUCCESS
 }
 
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
+/// Keeps memory in line with what is in use on machines with many cores. glibc makes up to eight
+/// heaps per core, and hosts with transparent huge pages set to "always" back each of them with
+/// 2 MiB pages that stay resident when only a few bytes are needed. Must run before any thread
+/// starts.
+#[cfg(target_os = "linux")]
+fn limit_memory_overhead() {
+    // SAFETY: both calls only set process-wide flags and take plain integers.
+    unsafe {
+        libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
+        #[cfg(target_env = "gnu")]
+        libc::mallopt(libc::M_ARENA_MAX, 8);
+    }
+}
+
+/// `SYNAPSE_WORKER_THREADS`, or one per core up to eight. Disk reads, hashing and encryption
+/// run on a separate pool that grows as needed.
+fn worker_threads() -> usize {
+    std::env::var("SYNAPSE_WORKER_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .map(|n| n.min(256))
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8)))
+}
+
+fn main() -> std::process::ExitCode {
+    #[cfg(target_os = "linux")]
+    limit_memory_overhead();
+
+    match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads())
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime.block_on(run()),
+        Err(e) => {
+            eprintln!("Couldn't start: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> std::process::ExitCode {
     let args = Args::parse();
 
     if let Some(Subcommand::Migrate { client }) = args.command {

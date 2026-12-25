@@ -410,6 +410,7 @@ fn swarm_stats_to_summary(s: &synapse_engine::SwarmStats) -> TorrentSummary {
         super_seeding: false,
         first_last_piece_priority: false,
         seconds_seeding: None,
+        uploaded_bytes: Some(s.uploaded_bytes),
     }
 }
 
@@ -525,6 +526,10 @@ fn diff_summary(old: &TorrentSummary, new: &TorrentSummary) -> Option<TorrentDel
     }
     if (old.ratio - new.ratio).abs() > f32::EPSILON {
         delta.ratio = Some(new.ratio);
+        changed = true;
+    }
+    if old.uploaded_bytes != new.uploaded_bytes {
+        delta.uploaded_bytes = new.uploaded_bytes;
         changed = true;
     }
     if old.error_message != new.error_message {
@@ -1131,6 +1136,7 @@ impl SynapseControl for SynapseService {
             super_seeding: false,
             first_last_piece_priority: false,
             seconds_seeding: None,
+            uploaded_bytes: None,
         };
 
         self.upsert_torrent(summary);
@@ -2564,6 +2570,7 @@ mod tracker_host_tests {
             name: "n".into(),
             error_message: Some("disk full".into()),
             queue_position: 1,
+            uploaded_bytes: Some(5),
             ..Default::default()
         };
         let new = TorrentSummary {
@@ -2571,11 +2578,13 @@ mod tracker_host_tests {
             name: "n".into(),
             error_message: None,
             queue_position: 3,
+            uploaded_bytes: Some(9),
             ..Default::default()
         };
         let delta = diff_summary(&old, &new).expect("delta expected");
         assert_eq!(delta.error_message.as_deref(), Some(""));
         assert_eq!(delta.queue_position, Some(3));
+        assert_eq!(delta.uploaded_bytes, Some(9));
         bus.record_delta(delta.clone());
         bus.record_delta(TorrentDelta {
             hash: old.hash.clone(),
@@ -2595,6 +2604,7 @@ mod tracker_host_tests {
             Some(torrent_list_event::Event::Updated(d)) => {
                 assert_eq!(d.error_message.as_deref(), Some(""));
                 assert_eq!(d.queue_position, Some(3));
+                assert_eq!(d.uploaded_bytes, Some(9), "kept when deltas are merged");
                 assert_eq!(d.progress, Some(0.5));
             }
             other => panic!("unexpected event: {other:?}"),

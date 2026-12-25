@@ -13,7 +13,7 @@ RUN cargo build --release -p synapsed
 # Stage 2: Runtime — minimal Debian base, just the one binary and CA certs (tracker
 # announces over HTTPS need them).
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gosu && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gosu tini && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /app/target/release/synapsed /usr/local/bin/synapsed
 
@@ -42,4 +42,5 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
   CMD curl -fsS http://127.0.0.1:8080/api/v1/health 2>/dev/null || pidof synapsed >/dev/null || exit 1
 
 WORKDIR /var/lib/synapse
-ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
+# tini cleans up after the health check, which would otherwise leave dead curl processes behind.
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/docker-entrypoint.sh"]

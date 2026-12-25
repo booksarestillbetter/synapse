@@ -3,6 +3,22 @@
 All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.4.2] - 2026-12-25
+
+### Added
+
+- **Each torrent's upload total is in the list stream (`synapse-proto`, `synapse-rpc`).** `TorrentSummary` and `TorrentDelta` carry `uploaded_bytes`, so a manager such as Conduit can show it without a detail call per torrent. The change is additive; older clients are unaffected.
+- `SYNAPSE_WORKER_THREADS` sets the number of worker threads.
+
+### Changed
+
+- **Less memory on machines with many cores (`synapsed`).** On Linux, Synapse now opts out of transparent huge pages, which left mostly empty 2 MiB pages in memory, and limits glibc to eight heaps instead of eight per core. It starts one worker thread per core up to eight; disk reads, hashing and encryption still have their own pool.
+
+### Fixed
+
+- The Docker image's health check left a dead `curl` process behind now and then. The image now starts through `tini`, which cleans them up.
+- A Clippy warning from Rust 1.101 that failed the public CI.
+
 ## [2.4.1] - 2026-12-24
 
 ### Security

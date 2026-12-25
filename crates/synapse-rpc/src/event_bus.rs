@@ -116,6 +116,9 @@ impl EventBus {
                 if let Some(qp) = delta.queue_position {
                     existing.queue_position = Some(qp);
                 }
+                if let Some(up) = delta.uploaded_bytes {
+                    existing.uploaded_bytes = Some(up);
+                }
             })
             .or_insert(delta);
     }
