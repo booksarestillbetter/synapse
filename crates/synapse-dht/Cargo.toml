@@ -9,7 +9,7 @@ description = "BEP5 Kademlia DHT for the synapse rewrite. See doc/REWRITE_ROADMA
 
 [dependencies]
 socket2 = "0.6"
-ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["alloc", "fast"] }
 tokio = { workspace = true, features = ["net", "time", "sync"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }

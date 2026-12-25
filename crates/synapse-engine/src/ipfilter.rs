@@ -31,6 +31,48 @@ pub struct Ipv6Range {
     pub end: u128,
 }
 
+/// A blocklist a manager pushed, as packed address pairs: 8 bytes per IPv4 range and 32 per IPv6
+/// range, first and last address in network byte order.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PushedRanges {
+    v4: Vec<u8>,
+    v6: Vec<u8>,
+}
+
+impl PushedRanges {
+    const MAGIC: &'static [u8] = b"SYNIPF1\n";
+
+    /// `None` when either list isn't a whole number of ranges.
+    pub fn new(v4: Vec<u8>, v6: Vec<u8>) -> Option<Self> {
+        (v4.len().is_multiple_of(8) && v6.len().is_multiple_of(32)).then_some(Self { v4, v6 })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.v4.is_empty() && self.v6.is_empty()
+    }
+
+    pub fn load(path: &Path) -> std::io::Result<Self> {
+        let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "damaged pushed filter");
+        let bytes = std::fs::read(path)?;
+        let rest = bytes.strip_prefix(Self::MAGIC).ok_or_else(bad)?;
+        let (len, rest) = rest.split_at_checked(8).ok_or_else(bad)?;
+        let len = u64::from_be_bytes(len.try_into().map_err(|_| bad())?) as usize;
+        let (v4, v6) = rest.split_at_checked(len).ok_or_else(bad)?;
+        Self::new(v4.to_vec(), v6.to_vec()).ok_or_else(bad)
+    }
+
+    /// Written beside the target and moved into place, so a crash can't leave half a list.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        let mut out = Self::MAGIC.to_vec();
+        out.extend((self.v4.len() as u64).to_be_bytes());
+        out.extend(&self.v4);
+        out.extend(&self.v6);
+        let tmp = path.with_extension("part");
+        std::fs::write(&tmp, out)?;
+        std::fs::rename(&tmp, path)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct IpFilter {
     v4_ranges: Vec<Ipv4Range>,
@@ -55,6 +97,23 @@ impl IpFilter {
             start: start_u32.min(end_u32),
             end: start_u32.max(end_u32),
         });
+    }
+
+    pub fn add_pushed(&mut self, ranges: &PushedRanges) {
+        for r in ranges.v4.as_chunks::<8>().0 {
+            let v = u64::from_be_bytes(*r);
+            self.add_v4_range(((v >> 32) as u32).into(), (v as u32).into(), "");
+        }
+        for r in ranges.v6.as_chunks::<32>().0 {
+            let (a, b) = r.split_at(16);
+            let addr = |half: &[u8]| {
+                Ipv6Addr::from(
+                    half.iter()
+                        .fold(0u128, |n, byte| n << 8 | u128::from(*byte)),
+                )
+            };
+            self.add_v6_range(addr(a), addr(b), "");
+        }
     }
 
     /// Adds an IPv4 CIDR block (e.g. 192.168.1.0/24).

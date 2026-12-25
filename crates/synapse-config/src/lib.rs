@@ -43,6 +43,7 @@ pub struct Config {
     pub search: SearchConfig,
     pub updates: UpdatesConfig,
     pub proxy: ProxyConfig,
+    pub tls: TlsConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -607,6 +608,50 @@ impl Default for CircuitBreakerConfig {
             initial_backoff_seconds: 30,
             max_backoff_seconds: 600,
         }
+    }
+}
+
+/// Serve the gRPC control plane and the HTTP side (REST API, web UI, Swagger UI, metrics) over
+/// TLS. Setting `cert_file` and `key_file` turns it on for both; `grpc` / `http` can leave one
+/// of them on plain text (e.g. behind a TLS proxy). Changing it needs a restart.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TlsConfig {
+    /// PEM certificate chain, server certificate first.
+    pub cert_file: Option<PathBuf>,
+    /// PEM private key (PKCS#8, PKCS#1 or SEC1) for that certificate.
+    pub key_file: Option<PathBuf>,
+    /// Use TLS on the gRPC control plane. Default: true (when a certificate is set).
+    pub grpc: bool,
+    /// Use TLS on the HTTP server. Default: true (when a certificate is set).
+    pub http: bool,
+}
+
+impl Default for TlsConfig {
+    fn default() -> Self {
+        Self {
+            cert_file: None,
+            key_file: None,
+            grpc: true,
+            http: true,
+        }
+    }
+}
+
+impl TlsConfig {
+    /// The certificate and key, when TLS is configured.
+    pub fn files(&self) -> Option<(&Path, &Path)> {
+        Some((self.cert_file.as_deref()?, self.key_file.as_deref()?))
+    }
+
+    /// Whether the gRPC control plane is served over TLS.
+    pub fn grpc_enabled(&self) -> bool {
+        self.grpc && self.files().is_some()
+    }
+
+    /// Whether the HTTP server is served over TLS.
+    pub fn http_enabled(&self) -> bool {
+        self.http && self.files().is_some()
     }
 }
 
@@ -1259,6 +1304,12 @@ impl Config {
         if let Ok(val) = std::env::var("SYNAPSE_WEB_ROOT") {
             self.web.web_root = Some(PathBuf::from(val));
         }
+        if let Ok(val) = std::env::var("SYNAPSE_TLS_CERT_FILE") {
+            self.tls.cert_file = Some(PathBuf::from(val)).filter(|p| !p.as_os_str().is_empty());
+        }
+        if let Ok(val) = std::env::var("SYNAPSE_TLS_KEY_FILE") {
+            self.tls.key_file = Some(PathBuf::from(val)).filter(|p| !p.as_os_str().is_empty());
+        }
 
         // Circuit Breaker
         if let Ok(val) = std::env::var("SYNAPSE_CIRCUIT_BREAKER_ENABLED") {
@@ -1449,6 +1500,11 @@ pub fn validate_config(config: &Config) -> Result<(), ConfigError> {
             "invalid rpc.listen_addr: {:?}",
             config.rpc.listen_addr
         )));
+    }
+    if config.tls.cert_file.is_some() != config.tls.key_file.is_some() {
+        return Err(ConfigError::Validation(
+            "tls.cert_file and tls.key_file must be set together".to_string(),
+        ));
     }
     if config.disk.max_open_files == 0 {
         return Err(ConfigError::Validation(

@@ -34,6 +34,7 @@ service SynapseControl {
   rpc ReannounceTorrents(TorrentHashesRequest) returns (CommandResponse);
   rpc ReplaceTrackers(ReplaceTrackersRequest) returns (CommandResponse);
   rpc ReloadIpFilter(Empty) returns (ReloadIpFilterResponse);
+  rpc SetIpFilter(SetIpFilterRequest) returns (ReloadIpFilterResponse);
 
   // Super-seeding, first/last piece priority, category/tags/seed-limit metadata, export
   rpc SetSuperSeeding(SuperSeedingRequest) returns (CommandResponse);
@@ -113,6 +114,13 @@ message ReplaceTrackersRequest {
 
 message ReloadIpFilterResponse {
   uint32 rules = 1; // rules active after the reload
+}
+
+// Replaces the blocklist a manager pushed earlier. It is kept across restarts and used on top of
+// the daemon's own `blocked_ip_ranges` and `ip_filter_file`. Both fields empty removes it.
+message SetIpFilterRequest {
+  bytes v4_ranges = 1; // 8 bytes per range: first and last address, network byte order
+  bytes v6_ranges = 2; // 32 bytes per range: first and last address, network byte order
 }
 
 message SuperSeedingRequest {

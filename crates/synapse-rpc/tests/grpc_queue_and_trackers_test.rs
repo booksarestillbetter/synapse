@@ -311,6 +311,51 @@ async fn reloading_the_ip_filter_rereads_the_blocklist_file() {
 }
 
 #[tokio::test]
+async fn a_pushed_filter_adds_to_the_configured_one_and_survives_a_restart() {
+    let (mut client, swarm) = start().await;
+    let file = std::env::temp_dir().join(format!("synapse-pushed-{}.bin", std::process::id()));
+    swarm.restore_pushed_ip_filter(file.clone());
+    swarm.load_ip_filter_config(&["192.0.2.0/24".into()], None);
+    let blocked = |s: &SwarmEngine, ip: &str| s.ip_filter().read().is_blocked(ip.parse().unwrap());
+
+    let v6 = |a: &str| a.parse::<std::net::Ipv6Addr>().unwrap().octets();
+    let push = SetIpFilterRequest {
+        v4_ranges: vec![4, 5, 6, 0, 4, 5, 6, 255],
+        v6_ranges: [v6("2001:db8::"), v6("2001:db8::ff")].concat(),
+    };
+    let r = client
+        .set_ip_filter(push.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(r.rules, 3);
+    for ip in ["4.5.6.0", "4.5.6.255", "2001:db8::7", "192.0.2.9"] {
+        assert!(blocked(&swarm, ip), "{ip}");
+    }
+    assert!(!blocked(&swarm, "4.5.7.0") && !blocked(&swarm, "2001:db8::100"));
+
+    // Cut-off data changes nothing.
+    let bad = SetIpFilterRequest {
+        v4_ranges: vec![1, 2, 3],
+        v6_ranges: vec![],
+    };
+    assert!(client.set_ip_filter(bad).await.is_err());
+    assert!(blocked(&swarm, "4.5.6.7"));
+
+    // A new daemon finds it again.
+    let (mut client, swarm) = start().await;
+    swarm.restore_pushed_ip_filter(file.clone());
+    swarm.load_ip_filter_config(&["192.0.2.0/24".into()], None);
+    assert!(blocked(&swarm, "4.5.6.7") && blocked(&swarm, "2001:db8::7"));
+
+    // Removing it leaves the configured ranges.
+    let empty = SetIpFilterRequest::default();
+    client.set_ip_filter(empty).await.unwrap();
+    assert!(!blocked(&swarm, "4.5.6.7") && blocked(&swarm, "192.0.2.9"));
+    assert!(!file.exists());
+}
+
+#[tokio::test]
 async fn super_seeding_and_first_last_priority_toggle_the_torrent_handle() {
     let (mut client, swarm) = start().await;
     add(&mut client, A).await;

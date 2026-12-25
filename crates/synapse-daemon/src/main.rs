@@ -18,6 +18,7 @@ use synapse_rpc::{EventBus, SynapseService};
 
 mod inspect;
 mod logging;
+mod tls;
 use logging::LIFECYCLE_TARGET;
 mod migrate;
 
@@ -723,6 +724,7 @@ async fn main() -> std::process::ExitCode {
     synapse_engine::announcer::set_fallback_trackers_enabled(
         config.network.enable_fallback_trackers,
     );
+    swarm.restore_pushed_ip_filter(Path::new(&config.disk.session_dir).join("pushed-ipfilter.bin"));
     swarm.load_ip_filter_config(
         &config.network.blocked_ip_ranges,
         config
@@ -1029,7 +1031,22 @@ async fn main() -> std::process::ExitCode {
             }
         };
         let bound_rpc_addr = rpc_listener.local_addr().unwrap_or(rpc_addr);
-        let rpc_incoming = tokio_stream::wrappers::TcpListenerStream::new(rpc_listener);
+        let rpc_tls = match config.tls.files().filter(|_| config.tls.grpc_enabled()) {
+            Some((cert, key)) => match tls::acceptor(cert, key, tls::ALPN_GRPC) {
+                Ok(acceptor) => Some(acceptor),
+                Err(e) => {
+                    tracing::error!(target: LIFECYCLE_TARGET, "gRPC TLS: {}", e);
+                    let _ = shutdown_tx.send(true);
+                    for h in bg_handles {
+                        h.abort();
+                    }
+                    flusher_handle.abort();
+                    return std::process::ExitCode::FAILURE;
+                }
+            },
+            None => None,
+        };
+        let rpc_scheme = if rpc_tls.is_some() { "https" } else { "http" };
 
         // `verify_auth` was previously defined but never invoked from any handler — every RPC
         // was reachable with no token at all regardless of config. A Tonic interceptor runs
@@ -1044,7 +1061,7 @@ async fn main() -> std::process::ExitCode {
             };
 
         let mut grpc_shutdown = shutdown_rx.clone();
-        tracing::info!(target: LIFECYCLE_TARGET, "⚡ gRPC Control Plane listening on http://{}", bound_rpc_addr);
+        tracing::info!(target: LIFECYCLE_TARGET, "⚡ gRPC Control Plane listening on {}://{}", rpc_scheme, bound_rpc_addr);
         server_handles.push(tokio::spawn(async move {
             let shutdown_signal = async move {
                 while grpc_shutdown.changed().await.is_ok() {
@@ -1058,11 +1075,24 @@ async fn main() -> std::process::ExitCode {
                 .max_encoding_message_size(synapse_rpc::MAX_GRPC_MESSAGE_BYTES);
             let grpc_svc =
                 tonic::service::interceptor::InterceptedService::new(grpc_server, interceptor);
-            if let Err(e) = tonic::transport::Server::builder()
-                .add_service(grpc_svc)
-                .serve_with_incoming_shutdown(rpc_incoming, shutdown_signal)
-                .await
-            {
+            let router = tonic::transport::Server::builder().add_service(grpc_svc);
+            let result = match rpc_tls {
+                Some(acceptor) => {
+                    let (incoming, accept_task) = tls::incoming(rpc_listener, acceptor);
+                    let result = router
+                        .serve_with_incoming_shutdown(incoming, shutdown_signal)
+                        .await;
+                    accept_task.abort();
+                    result
+                }
+                None => {
+                    let incoming = tokio_stream::wrappers::TcpListenerStream::new(rpc_listener);
+                    router
+                        .serve_with_incoming_shutdown(incoming, shutdown_signal)
+                        .await
+                }
+            };
+            if let Err(e) = result {
                 tracing::error!(target: LIFECYCLE_TARGET, "gRPC server error: {}", e);
             }
         }));
@@ -1120,6 +1150,25 @@ async fn main() -> std::process::ExitCode {
             }
         };
         let bound_http_addr = http_listener.local_addr().unwrap_or(http_addr);
+        let http_tls = match config.tls.files().filter(|_| config.tls.http_enabled()) {
+            Some((cert, key)) => match tls::acceptor(cert, key, tls::ALPN_HTTP) {
+                Ok(acceptor) => Some(acceptor),
+                Err(e) => {
+                    tracing::error!(target: LIFECYCLE_TARGET, "HTTP TLS: {}", e);
+                    let _ = shutdown_tx.send(true);
+                    for h in server_handles {
+                        h.abort();
+                    }
+                    for h in bg_handles {
+                        h.abort();
+                    }
+                    flusher_handle.abort();
+                    return std::process::ExitCode::FAILURE;
+                }
+            },
+            None => None,
+        };
+        let http_scheme = if http_tls.is_some() { "https" } else { "http" };
 
         let http_engine = swarm.clone();
         let http_auth = web_auth_token.clone();
@@ -1130,17 +1179,18 @@ async fn main() -> std::process::ExitCode {
         let http_rate_limiter = shared_auth_rate_limiter.clone();
         let mut http_shutdown = shutdown_rx.clone();
         let web_enabled = web_config.enabled;
-        tracing::info!(target: LIFECYCLE_TARGET, "🌐 REST API & Web Server listening on http://{}", bound_http_addr);
+        tracing::info!(target: LIFECYCLE_TARGET, "🌐 REST API & Web Server listening on {}://{}", http_scheme, bound_http_addr);
         if web_enabled {
-            tracing::info!(target: LIFECYCLE_TARGET, "   - Web Interface:          http://{}/", bound_http_addr);
+            tracing::info!(target: LIFECYCLE_TARGET, "   - Web Interface:          {}://{}/", http_scheme, bound_http_addr);
         }
         tracing::info!(
             target: LIFECYCLE_TARGET,
-            "   - Interactive Swagger UI: http://{}/swagger-ui",
+            "   - Interactive Swagger UI: {}://{}/swagger-ui",
+            http_scheme,
             bound_http_addr
         );
         if metrics_enabled {
-            tracing::info!(target: LIFECYCLE_TARGET, "   - Prometheus Metrics:     http://{}/metrics", bound_http_addr);
+            tracing::info!(target: LIFECYCLE_TARGET, "   - Prometheus Metrics:     {}://{}/metrics", http_scheme, bound_http_addr);
         }
 
         server_handles.push(tokio::spawn(async move {
@@ -1160,7 +1210,11 @@ async fn main() -> std::process::ExitCode {
                     }
                 }
             };
-            if let Err(e) = axum::serve(
+            if let Some(acceptor) = http_tls {
+                let (incoming, accept_task) = tls::incoming(http_listener, acceptor);
+                tls::serve_http(incoming, app, shutdown_signal).await;
+                accept_task.abort();
+            } else if let Err(e) = axum::serve(
                 http_listener,
                 app.into_make_service_with_connect_info::<SocketAddr>(),
             )

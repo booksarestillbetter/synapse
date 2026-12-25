@@ -22,6 +22,16 @@ Enforced on every gRPC method (via a Tonic interceptor) and on `/api/v1/*` REST 
 health checks and Prometheus scraping are conventionally same-trust-network concerns, and
 gating `/metrics` would break a scrape config that doesn't send arbitrary headers.
 
+### TLS
+
+With `[tls] cert_file` and `key_file` set, both control planes are served over TLS on their
+usual ports: gRPC as HTTP/2 over TLS (ALPN `h2`), and the REST API, web UI, Swagger UI and
+`/metrics` as HTTPS (HTTP/1.1). Plain-text connections to a TLS port fail. Set `grpc = false`
+or `http = false` in `[tls]` to keep one side on plain text. Clients connect with `https://`
+and must trust the certificate (or, on a private network, choose to skip the check). Turn TLS
+on whenever an `auth_token` crosses a network you don't control: without it, the token travels
+in the clear.
+
 ---
 
 ## 1. High-Performance gRPC Control Plane (`synapse.v2`)

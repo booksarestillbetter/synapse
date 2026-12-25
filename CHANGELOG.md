@@ -3,6 +3,24 @@
 All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.4.1] - 2026-12-24
+
+### Security
+
+- **Ten published vulnerabilities in dependencies.** `serde_json` 1.0.157 (deeply nested JSON could overflow the stack, RUSTSEC-2026-0650, and two smaller ones: -0649, -0659), `ed25519-dalek` 3 with a fixed `curve25519-dalek` (wrong results on AVX-512 processors, RUSTSEC-2026-0620; Synapse uses it to check signed DHT items), and `quinn-proto` / `quinn-udp` in the lock file (RUSTSEC-2026-0338, -0340, -0343, -0523, -0524, -0538). Withdrawn releases of `serde`, `pin-project-lite` and `chacha20` are replaced too.
+
+## [2.4.0] - 2026-12-24
+
+### Added
+
+- **A blocklist can be pushed over gRPC (`synapse-proto`, `synapse-rpc`, `synapse-engine`).** The new `SetIpFilter` call hands over a whole list of IPv4 and IPv6 ranges, so a manager such as Conduit can keep several daemons on one list without placing a file on each host. It replaces the list pushed before (an empty one removes it) and works alongside `blocked_ip_ranges` and `ip_filter_file`, which stay as they are. It is saved in the session directory (`pushed-ipfilter.bin`) and loaded again at startup. Daemons that have it report the `ip_filter_push_v1` capability; the change is additive, so older clients are unaffected.
+
+## [2.3.0] - 2026-12-19
+
+### Added
+
+- **TLS for the control planes (`synapse-daemon`, `synapse-config`).** A new `[tls]` section (`cert_file`, `key_file`, or `SYNAPSE_TLS_CERT_FILE` / `SYNAPSE_TLS_KEY_FILE`) serves the gRPC API and the HTTP server (REST API, web UI, Swagger UI, metrics) over TLS, so the auth token and everything else no longer cross the network in the clear. Before, the only option was a separate TLS proxy in front. `grpc = false` or `http = false` keeps one side on plain text. TLS handshakes run in their own tasks with a 10-second limit, so a slow client can't hold up others, and the client's address still reaches the auth rate limiter. Conduit connects to it when "Use HTTPS" is turned on for the Synapse node.
+
 ## [2.2.38] - 2026-12-16
 
 ### Added

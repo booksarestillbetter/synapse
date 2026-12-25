@@ -17,7 +17,7 @@ use synapse_picker::Bitfield;
 
 use crate::announcer::{AnnounceScheduler, Announcer, TrackerReport};
 use crate::circuit_breaker::PeerCircuitBreaker;
-use crate::ipfilter::IpFilter;
+use crate::ipfilter::{IpFilter, PushedRanges};
 use crate::lifecycle::LifecycleDispatcher;
 use crate::lsd::LsdManager;
 use crate::peer::{accept_router_indexed, PeerEvent};
@@ -781,6 +781,8 @@ pub struct SwarmEngine {
     queue_order: Arc<Mutex<Vec<[u8; 20]>>>,
     /// Where the IP filter was loaded from, so it can be re-read on demand.
     ip_filter_source: Arc<Mutex<(Vec<String>, Option<PathBuf>)>>,
+    /// The blocklist a manager pushed, and the file that keeps it across restarts.
+    pushed_ip_filter: Arc<Mutex<(PushedRanges, Option<PathBuf>)>>,
     settings: Arc<RwLock<DynamicSessionSettings>>,
     metrics: Arc<GlobalEngineMetrics>,
     announce_scheduler: Arc<AnnounceScheduler>,
@@ -902,6 +904,7 @@ impl SwarmEngine {
             queue_manager: Arc::new(RwLock::new(QueueManager::new(QueueConfig::default()))),
             queue_order: Arc::new(Mutex::new(Vec::new())),
             ip_filter_source: Arc::new(Mutex::new((Vec::new(), None))),
+            pushed_ip_filter: Arc::default(),
             settings,
             metrics: Arc::new(GlobalEngineMetrics::default()),
             announce_scheduler: announce_scheduler.clone(),
@@ -1086,12 +1089,50 @@ impl SwarmEngine {
                 Err(e) => warn!("Failed to load ipfilter file {}: {e}", path.display()),
             }
         }
+        filter.add_pushed(&self.pushed_ip_filter.lock().0);
         filter.normalize();
         info!(
             "IP filter active with {} total rule(s)",
             filter.total_rules()
         );
         *self.ip_filter.write() = filter;
+    }
+
+    /// Where a pushed blocklist is kept, and the one saved there earlier. Call before
+    /// `load_ip_filter_config`, which puts it to use.
+    pub fn restore_pushed_ip_filter(&self, path: PathBuf) {
+        let ranges = match PushedRanges::load(&path) {
+            Ok(r) => r,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => PushedRanges::default(),
+            Err(e) => {
+                warn!(
+                    "Failed to load the pushed IP filter {}: {e}",
+                    path.display()
+                );
+                PushedRanges::default()
+            }
+        };
+        *self.pushed_ip_filter.lock() = (ranges, Some(path));
+    }
+
+    /// Replaces the pushed blocklist (an empty one removes it) and returns how many rules are
+    /// active with the configured ones.
+    pub fn set_pushed_ip_filter(&self, ranges: &PushedRanges) -> std::io::Result<usize> {
+        {
+            let mut pushed = self.pushed_ip_filter.lock();
+            if let Some(path) = &pushed.1 {
+                if ranges.is_empty() {
+                    match std::fs::remove_file(path) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                        _ => {}
+                    }
+                } else {
+                    ranges.save(path)?;
+                }
+            }
+            pushed.0 = ranges.clone();
+        }
+        Ok(self.reload_ip_filter())
     }
 
     /// Re-reads the IP filter from the sources it was last loaded from (the configured CIDR

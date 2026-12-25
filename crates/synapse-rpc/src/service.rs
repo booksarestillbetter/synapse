@@ -6,6 +6,7 @@ use futures::Stream;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use synapse_engine::ipfilter::PushedRanges;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 use tonic::{Request, Response, Status};
@@ -1555,6 +1556,7 @@ impl SynapseControl for SynapseService {
                 "reannounce_v1",
                 "replace_trackers_v1",
                 "ip_filter_reload_v1",
+                "ip_filter_push_v1",
                 "super_seeding_v1",
                 "first_last_piece_priority_v1",
                 "torrent_metadata_v1",
@@ -1722,6 +1724,27 @@ impl SynapseControl for SynapseService {
         let rules = tokio::task::spawn_blocking(move || engine.reload_ip_filter())
             .await
             .map_err(|e| Status::internal(format!("reload failed: {e}")))?;
+        Ok(Response::new(ReloadIpFilterResponse {
+            rules: rules as u32,
+        }))
+    }
+
+    async fn set_ip_filter(
+        &self,
+        request: Request<SetIpFilterRequest>,
+    ) -> Result<Response<ReloadIpFilterResponse>, Status> {
+        self.verify_auth(&request)?;
+        let Some(ref engine) = self.swarm_engine else {
+            return Err(Status::unavailable("SwarmEngine not configured"));
+        };
+        let req = request.into_inner();
+        let pushed = PushedRanges::new(req.v4_ranges, req.v6_ranges)
+            .ok_or_else(|| Status::invalid_argument("ranges are cut off"))?;
+        let engine = engine.clone();
+        let rules = tokio::task::spawn_blocking(move || engine.set_pushed_ip_filter(&pushed))
+            .await
+            .map_err(|e| Status::internal(format!("setting the filter failed: {e}")))?
+            .map_err(|e| Status::internal(format!("could not save the filter: {e}")))?;
         Ok(Response::new(ReloadIpFilterResponse {
             rules: rules as u32,
         }))
@@ -2277,6 +2300,14 @@ mod tracker_host_tests {
         assert_eq!(
             service
                 .reload_ip_filter(Request::new(Empty::default()))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::Unauthenticated
+        );
+        assert_eq!(
+            service
+                .set_ip_filter(Request::new(SetIpFilterRequest::default()))
                 .await
                 .unwrap_err()
                 .code(),

@@ -116,6 +116,18 @@ listen_addr = "127.0.0.1:50051"
 # loopback-only bind, not for anything reachable off-host).
 # auth_token = "change-me-to-a-real-secret"
 
+[tls]
+# Serve the gRPC control plane and the HTTP server (REST API, web UI, Swagger UI, metrics) over
+# TLS. Set both files to turn it on; leave them unset for plain text (the default). A client
+# must then use https:// and trust the certificate: Conduit trusts the system store (in Docker,
+# put your CA in /data/ca-certificates/) or can skip the check for a self-signed certificate.
+# Also settable with SYNAPSE_TLS_CERT_FILE / SYNAPSE_TLS_KEY_FILE. Needs a restart.
+# cert_file = "/etc/synapse/tls/fullchain.pem"   # PEM chain, server certificate first
+# key_file = "/etc/synapse/tls/privkey.pem"      # PEM key (PKCS#8, PKCS#1 or SEC1)
+# Keep one side on plain text, e.g. when it already sits behind a TLS proxy. Default: true / true
+# grpc = true
+# http = true
+
 [lifecycle]
 # What happens to a torrent's files once it finishes downloading. By default: nothing —
 # synapse leaves everything at [disk].download_dir and does no further placement. There are
