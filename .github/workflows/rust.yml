@@ -14,7 +14,7 @@ jobs:
     name: Lint & Format Gates
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - uses: dtolnay/rust-toolchain@stable
       with:
         components: rustfmt, clippy
@@ -29,7 +29,7 @@ jobs:
     name: Workspace Tests
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - uses: dtolnay/rust-toolchain@stable
     - name: Rust Cache
       uses: Swatinem/rust-cache@v2
@@ -44,31 +44,32 @@ jobs:
     name: Cargo Deny (Licenses & Bans)
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - uses: EmbarkStudios/cargo-deny-action@v2
 
   security-audit:
     name: Security Vulnerability Audit
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
-    - uses: rustsec/audit-check@v1.4.1
-      with:
-        token: ${{ secrets.GITHUB_TOKEN }}
+    - uses: actions/checkout@v7
+    - name: Install cargo-audit
+      run: cargo install cargo-audit --locked
+    - name: Audit
+      run: cargo audit
 
   package:
     name: Release Build
     runs-on: ubuntu-latest
     needs: [lint-and-fmt, test, deny]
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - uses: dtolnay/rust-toolchain@stable
     - name: Rust Cache
       uses: Swatinem/rust-cache@v2
     - name: Build
       run: cargo build --locked --release -p synapsed --verbose
     - name: Upload Artifact Linux
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: synapsed-linux-x86_64
         path: target/release/synapsed
