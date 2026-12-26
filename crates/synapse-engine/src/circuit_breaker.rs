@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::debug;
 
 const CANARY_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_TRACKED_PEERS: usize = 65_536;
@@ -178,7 +178,7 @@ impl PeerCircuitBreaker {
                         entry.canary_in_flight = true;
                         entry.canary_started_at = Some(now);
                         entry.last_dispatched = Some(now);
-                        info!(
+                        debug!(
                             "Peer circuit breaker for {} transitioned to HalfOpenCanary. Testing canary connection.",
                             addr
                         );
@@ -212,7 +212,7 @@ impl PeerCircuitBreaker {
 
                 // Promotion check: recovery window elapsed and at least 3 successful handshakes
                 if elapsed >= recovery_duration && entry.consecutive_successes >= 3 {
-                    info!(
+                    debug!(
                         "Peer {} completed recovery ramp-up with {} successes. Circuit breaker promoted to Healthy.",
                         addr, entry.consecutive_successes
                     );
@@ -255,7 +255,7 @@ impl PeerCircuitBreaker {
                 entry.canary_started_at = None;
                 match entry.state {
                     CircuitState::HalfOpenCanary => {
-                        info!(
+                        debug!(
                             "Canary connection succeeded for peer {}! Entering Recovering ramp-up phase.",
                             addr
                         );
@@ -315,7 +315,7 @@ impl PeerCircuitBreaker {
         match entry.state {
             CircuitState::Healthy => {
                 if entry.consecutive_failures >= failure_threshold {
-                    warn!(
+                    debug!(
                         "Peer circuit breaker tripped for {} after {} consecutive failures. Backing off for {:?}.",
                         addr, entry.consecutive_failures, initial_backoff
                     );
@@ -328,7 +328,7 @@ impl PeerCircuitBreaker {
                 entry.state = CircuitState::Tripped;
                 entry.backoff_duration = (entry.backoff_duration * 2).min(max_backoff);
                 entry.recovery_started_at = None;
-                warn!(
+                debug!(
                     "Canary connection failed for peer {}. Doubling backoff to {:?}.",
                     addr, entry.backoff_duration
                 );
@@ -338,7 +338,7 @@ impl PeerCircuitBreaker {
                 entry.state = CircuitState::Tripped;
                 entry.backoff_duration = (entry.backoff_duration * 2).min(max_backoff);
                 entry.recovery_started_at = None;
-                warn!(
+                debug!(
                     "Peer {} relapsed and failed during recovery ramp-up. Aborting recovery and re-tripping circuit breaker to {:?}.",
                     addr, entry.backoff_duration
                 );

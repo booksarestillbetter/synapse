@@ -3,6 +3,16 @@
 All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.4.3] - 2026-12-25
+
+### Changed
+
+- **Quieter log (`synapse-engine`).** Messages about single peers that can't be reached, or can be reached again, are now logged at `debug`. They are normal for BitTorrent, and at `info` they filled the log with about a thousand warnings an hour and hid the ones that matter. Tracker problems are still warnings.
+
+### Fixed
+
+- **Magnet links could sit for minutes before starting (`synapse-engine`).** Until a magnet's details have arrived, Synapse doesn't know how many pieces the torrent has, but it still sent peers an empty list of the pieces it had. Other clients treat that as an error and disconnect, so nearly every peer hung up, and the download only started if one happened to send the details first. Synapse now says it has nothing yet, or sends no list to peers that don't support that message.
+
 ## [2.4.2] - 2026-12-25
 
 ### Added

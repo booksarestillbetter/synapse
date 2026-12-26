@@ -1439,6 +1439,12 @@ impl Torrent {
                     our_bitfield.as_bytes(),
                 )));
             }
+        } else if num_pieces == 0 {
+            // A magnet still waiting for its metadata doesn't know the piece count, so any
+            // bitfield would have the wrong length, and other clients disconnect over that.
+            if info.supports_fast() {
+                handle.try_send(Message::HaveNone);
+            }
         } else {
             handle.try_send(Message::Bitfield(Bytes::copy_from_slice(
                 our_bitfield.as_bytes(),
@@ -5410,6 +5416,40 @@ mod tests {
             rx.try_recv().is_err(),
             "must not send RejectRequest to peer without Fast Extension"
         );
+    }
+
+    #[tokio::test]
+    async fn a_magnet_without_metadata_never_sends_a_bitfield() {
+        let uri = format!("magnet:?xt=urn:btih:{}&dn=magnet-test", "ab".repeat(20));
+        for fast in [true, false] {
+            let info = Arc::new(synapse_meta::Info::from_magnet(&uri).unwrap());
+            let tmp = tempfile::tempdir().unwrap();
+            let disk = Arc::new(DiskEngine::new_blocking(1024 * 1024));
+            let mut torrent = Torrent::new(test_config(info, tmp.path().to_path_buf(), disk), None);
+            let (tx, mut rx) = mpsc::channel(32);
+            let addr = "127.0.0.1:6889".parse().unwrap();
+            let pinfo = PeerInfo {
+                info_hash: torrent.info.hash,
+                addr,
+                peer_id: [0x44; 20],
+                is_encrypted: false,
+                local_addr: None,
+                is_outbound: true,
+                reserved: [0, 0, 0, 0, 0, 0x10, 0, if fast { 0x04 } else { 0 }],
+                is_utp: false,
+            };
+            torrent
+                .on_connected(PeerHandle::new_for_test(9, addr, tx), pinfo)
+                .await;
+
+            let sent: Vec<Message> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+            assert!(
+                !sent.iter().any(|m| matches!(m, Message::Bitfield(_))),
+                "other clients disconnect over a bitfield of the wrong length: {sent:?}"
+            );
+            assert_eq!(sent.iter().any(|m| matches!(m, Message::HaveNone)), fast);
+            assert!(sent.iter().any(|m| matches!(m, Message::Extension { .. })));
+        }
     }
 
     #[tokio::test]
