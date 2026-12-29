@@ -11,7 +11,7 @@ mod transfer_bench;
 #[derive(Parser)]
 #[command(
     name = "synapse-bench",
-    version = "2.0.0",
+    version,
     about = "High-performance Load Generator, Swarm Simulator & Benchmark Harness for Synapse 2.0"
 )]
 struct Cli {

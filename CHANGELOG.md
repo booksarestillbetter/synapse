@@ -3,6 +3,14 @@
 All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.5.2] - 2026-12-29
+
+### Added
+- **`synapsed --version`** (or `-V`) prints the version and exits. `synapse-bench --version` now shows the real version too, not always 2.0.0.
+
+### Changed
+- **Built with Rust 1.99.** The Docker image and the tests moved from 1.94. Nothing changes in how Synapse works, and it still builds with Rust 1.88 or newer.
+
 ## [2.5.1] - 2026-12-29
 
 ### Fixed

@@ -25,6 +25,7 @@ mod migrate;
 #[derive(Parser)]
 #[command(
     name = "synapsed",
+    version,
     about = "Synapse 2.0 — High-Scale Next-Gen BitTorrent Daemon"
 )]
 struct Args {

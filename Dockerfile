@@ -2,7 +2,7 @@
 # io_uring is a runtime concern (needs a 5.1+ host kernel; synapse-diskio falls back to
 # POSIX I/O automatically when it isn't available), not a build-time one, so no special
 # kernel/headers requirement here beyond a normal Rust build environment.
-FROM rust:1.94-slim-bookworm AS builder
+FROM rust:1.99-slim-bookworm AS builder
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config protobuf-compiler libssl-dev && rm -rf /var/lib/apt/lists/*
 
