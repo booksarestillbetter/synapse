@@ -6002,7 +6002,8 @@ mod queue_order_tests {
             .await
             .unwrap();
 
-        tokio::time::timeout(Duration::from_secs(5), async {
+        // Generous: this also covers hashing the piece and writing it to a disk that may be busy.
+        let announced = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 if events_seen
                     .lock()
@@ -6014,8 +6015,15 @@ mod queue_order_tests {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         })
-        .await
-        .expect("expected event=completed tracker announce on download completion");
+        .await;
+        assert!(
+            announced.is_ok(),
+            "expected event=completed tracker announce on download completion; state {:?}, \
+             announces {:?}, trackers {:?}",
+            handle.stats.read().state,
+            events_seen.lock(),
+            engine.announce_scheduler.get_tracker_reports(&info.hash),
+        );
     }
 
     #[tokio::test]

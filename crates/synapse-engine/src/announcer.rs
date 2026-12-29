@@ -2152,6 +2152,14 @@ impl AnnounceScheduler {
                     (backoff as u64, failures + 1)
                 };
 
+                // If no tracker heard that the download finished, the retry has to say so again.
+                // `Started` isn't repeated: a late retry could follow the `Completed`.
+                let retry_event = if job.event == Event::Completed && !any_succeeded {
+                    Event::Completed
+                } else {
+                    Event::None
+                };
+
                 let finished_at = Instant::now();
                 let next_announce_at = finished_at + Duration::from_secs(delay_secs);
 
@@ -2192,7 +2200,7 @@ impl AnnounceScheduler {
                         info_hash: job.info_hash,
                         next_announce_at,
                         is_downloading: is_dl,
-                        event: Event::None,
+                        event: retry_event,
                     });
                 }
 
@@ -2234,6 +2242,82 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A tracker that was down when the download finished must still be told, or the finished
+    /// download is never counted.
+    #[tokio::test]
+    async fn a_failed_completed_announce_is_retried_as_completed() {
+        use std::collections::BTreeMap;
+        use synapse_bencode::BEncode;
+
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead = format!("http://{}/announce", closed.local_addr().unwrap());
+        drop(closed);
+        let mut dict = BTreeMap::new();
+        dict.insert(b"name".to_vec(), BEncode::String(b"retry".to_vec()));
+        dict.insert(b"piece length".to_vec(), BEncode::Int(16384));
+        dict.insert(b"pieces".to_vec(), BEncode::String(vec![0u8; 20]));
+        dict.insert(b"length".to_vec(), BEncode::Int(16384));
+        dict.insert(b"private".to_vec(), BEncode::Int(1));
+        let mut top = BTreeMap::new();
+        top.insert(b"announce".to_vec(), BEncode::String(dead.into_bytes()));
+        top.insert(b"info".to_vec(), BEncode::Dict(dict));
+        let info = Arc::new(Info::from_bencode(BEncode::Dict(top)).unwrap());
+
+        let announcer = Arc::new(Announcer::new(
+            [0x12; 20],
+            Arc::new(RwLock::new(0)),
+            Arc::new(crate::circuit_breaker::PeerCircuitBreaker::default()),
+        ));
+        let scheduler =
+            AnnounceScheduler::new(announcer, 2, Duration::from_secs(1800), Duration::ZERO);
+        let stats = Arc::new(RwLock::new(SwarmStats {
+            info_hash: info.hash,
+            name: info.name.clone(),
+            total_size: info.total_len,
+            progress: 0.0,
+            state: crate::swarm::SwarmState::Seeding,
+            tier: crate::swarm::SwarmTier::Hot,
+            download_rate: 0,
+            upload_rate: 0,
+            downloaded_bytes: 0,
+            uploaded_bytes: 0,
+            peers_connected: 0,
+            peers_sending: 0,
+            eta_seconds: 0,
+            ratio: 0.0,
+            download_dir: String::new(),
+            added_at: 0,
+            is_private: info.private,
+            is_stalled: false,
+            last_transfer_at: 0,
+            piece_count: info.pieces(),
+            piece_size: info.piece_len,
+        }));
+        let (tx, _rx) = mpsc::channel(4);
+        scheduler.register(info.hash, info.clone(), stats, tx, false);
+        scheduler.queue.lock().clear();
+
+        for (event, retried_as) in [
+            (Event::Completed, Event::Completed),
+            (Event::Started, Event::None),
+        ] {
+            scheduler.schedule_now(&info.hash, false, event);
+            scheduler.dispatch_batch().await;
+            let retry = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    if let Some(job) = scheduler.queue.lock().pop() {
+                        break job;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("a failed announce is queued again");
+            assert_eq!(retry.event, retried_as);
+            assert!(retry.next_announce_at > Instant::now());
+        }
+    }
 
     #[tokio::test]
     async fn bep12_tier_failover_stops_once_tier_succeeds() {

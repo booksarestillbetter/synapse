@@ -3,6 +3,13 @@
 All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.5.1] - 2026-12-29
+
+### Fixed
+
+- **A tracker that was unreachable when a download finished is still told about it (`synapse-engine`).** If that announce failed, the retry left out `event=completed`, so the tracker never counted the finished download. The retry now says it again until a tracker answers.
+- The test for that announce allows for a busy disk, and says what it saw when it fails.
+
 ## [2.5.0] - 2026-12-29
 
 ### Added
