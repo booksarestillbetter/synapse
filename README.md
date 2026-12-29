@@ -1,6 +1,6 @@
 # Synapse 2.0
 [![Rust Build](https://github.com/booksarestillbetter/synapse/actions/workflows/rust.yml/badge.svg)](https://github.com/booksarestillbetter/synapse/actions/workflows/rust.yml)
-[![Version 2.4.3](https://img.shields.io/badge/version-2.4.3-blue.svg)](CHANGELOG.md)
+[![Version 2.5.0](https://img.shields.io/badge/version-2.5.0-blue.svg)](CHANGELOG.md)
 [![License: ISC](https://img.shields.io/badge/License-ISC-yellow.svg)](LICENSE)
 
 Synapse 2.0 is an ultra-high-performance, headless BitTorrent daemon built from the ground up in modern async Rust (Tokio/Tonic). It runs completely standalone as a **next-generation BitTorrent engine**, and its gRPC/REST control plane is built to be driven by any compatible media-management front-end that wants a high-scale retriever backend — see [`docs/CLIENT_PROTOCOLS_AND_SDK.md`](docs/CLIENT_PROTOCOLS_AND_SDK.md). Synapse ships with a lightweight built-in web interface (zero setup, embedded in the daemon binary — see below), or drive it with [**Conduit**](https://github.com/booksarestillbetter/conduit) (recommended) for the full multi-node, Arr-aware experience; any other front-end implementing the client contract works the same way.
@@ -84,6 +84,7 @@ Row-by-row status, with the evidence behind each claim, is in [`docs/BEP_SUPPORT
 - **Token-Bucket Rate Limiter & Turtle Mode (`synapse-engine`)**: Lockless atomic token-bucket upload/download rate limiters with scheduled alternative speed windows and bitmask day calculations.
 - **Queue Manager & Auto-Stop Rules (`synapse-engine`)**: Enforces concurrency limits (`max_active_downloads`, `max_active_seeds`), stalled torrent auto-bypass, and auto-pauses swarms upon reaching target share ratio or maximum seed duration.
 - **Dual-Tier Circuit Breakers (`synapse-engine`, `synapse-tracker`)**: Prevents announce storms and peer socket/FD starvation using host-level tracker and endpoint-level peer circuit breakers with 3-state canary probing (`Healthy` -> `Tripped` -> `HalfOpenCanary`). See [`docs/CIRCUIT_BREAKER.md`](docs/CIRCUIT_BREAKER.md).
+- **Damage Detection Before Upload (`synapse-engine`)**: Each piece is tested against its hash before its first upload since the torrent became active. Data that went bad on disk is refused, never sent, and stops the torrent with an error; a recheck downloads only the bad pieces again and then runs the completion plugins once more. Verified end to end in `corrupt_piece_repair_e2e`.
 - **IP Blocklist Filter (`synapse-engine`)**: CIDR and range matching engine to reject blacklisted IP addresses.
 - **Filesystem Watch Directory (`synapsed`)**: Background directory watcher automatically ingesting `.torrent` files and archiving them into `.imported`.
 

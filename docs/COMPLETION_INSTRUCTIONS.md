@@ -34,8 +34,12 @@ See `example_config.toml` for the full annotated reference.
 Once per torrent, the moment its last piece is verified and written to disk (the same event
 that also drives the `auto_hardlink`/staging path and `post_script`/`copy_script`, if any of
 those are also configured — every configured completion plugin runs independently, so you can
-run more than one). It does not fire on partial progress, on pause/resume, or on manual
-recheck.
+run more than one). It does not fire on partial progress, on pause/resume, or on a recheck that
+finds everything in order.
+
+It fires again when a recheck found damaged pieces in a finished torrent and they have been
+downloaded again, because whatever was filed the first time may be damaged too. A server that
+doesn't want the files a second time can answer with the torrent's own folder (`dir`).
 
 ## Request 1 — classify
 

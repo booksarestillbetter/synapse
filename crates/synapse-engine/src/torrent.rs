@@ -617,9 +617,33 @@ struct BlockReadSlice {
     is_padding: bool,
 }
 
+/// What a piece is read from, and where in the piece each part goes. `None` is padding.
+type PieceSlices = Vec<(Option<ReadJob>, std::ops::Range<usize>)>;
+
+/// The outcome of testing a piece's data before its first upload; `None` until it's known.
+type PieceCheck = tokio::sync::watch::Receiver<Option<bool>>;
+
+/// Pieces read in full to be tested before an upload, across all torrents. Bounds the memory
+/// and the extra disk load when many peers ask for new pieces at once.
+static UPLOAD_CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
 enum ServeReadPlan {
     Single(ReadJob),
     Multi(Vec<BlockReadSlice>),
+}
+
+/// Reads a whole piece. `None` if any part of it can't be read in full.
+async fn read_piece(disk: &DiskEngine, slices: PieceSlices, len: usize) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; len];
+    for (job, range) in slices {
+        let Some(job) = job else { continue };
+        let data = disk.read(job).await.ok()?;
+        if data.len() != range.len() {
+            return None;
+        }
+        buf[range].copy_from_slice(&data);
+    }
+    Some(buf)
 }
 
 pub struct Torrent {
@@ -729,6 +753,17 @@ pub struct Torrent {
     final_download_dir: Option<PathBuf>,
     /// Active upload `serve_request` cancellation tokens indexed by `(peer_id, index, begin, length)`.
     in_flight_serves: InFlightServes,
+    /// Pieces tested (or being tested) before their first upload. Data can go bad on disk after
+    /// it was written, and a peer must not be sent that.
+    piece_checks: HashMap<u32, PieceCheck>,
+    /// Those that passed, kept apart because a channel per piece adds up.
+    good_pieces: HashSet<u32>,
+    corrupt_tx: mpsc::Sender<u32>,
+    corrupt_rx: Option<mpsc::Receiver<u32>>,
+    /// A recheck found bad pieces in a finished download; they're being downloaded again.
+    repairing: bool,
+    /// Told when such a repair is done, so the completion plugins can file the good data.
+    on_repaired: Option<mpsc::Sender<()>>,
 }
 
 impl Torrent {
@@ -781,6 +816,7 @@ impl Torrent {
         let (block_tree_tx, block_tree_rx) = mpsc::channel(4);
         let (merkle_tx, merkle_rx) = mpsc::channel(1);
         let (piece_write_tx, piece_write_rx) = mpsc::channel(64);
+        let (corrupt_tx, corrupt_rx) = mpsc::channel(4);
         Torrent {
             info: config.info,
             download_dir: config.download_dir,
@@ -863,7 +899,17 @@ impl Torrent {
             verified_serve_files: HashMap::new(),
             final_download_dir: None,
             in_flight_serves: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            piece_checks: HashMap::new(),
+            good_pieces: HashSet::new(),
+            corrupt_tx,
+            corrupt_rx: Some(corrupt_rx),
+            repairing: false,
+            on_repaired: None,
         }
+    }
+
+    pub fn set_on_repaired(&mut self, tx: mpsc::Sender<()>) {
+        self.on_repaired = Some(tx);
     }
 
     pub fn set_stop_signal(&mut self, rx: tokio::sync::watch::Receiver<bool>) {
@@ -959,7 +1005,11 @@ impl Torrent {
     }
 
     fn handle_fatal_storage_error(&mut self, err: &diskio::DiskError) {
-        let err_msg = format!("Fatal storage error: {err}");
+        self.fail(format!("Fatal storage error: {err}"));
+    }
+
+    /// Stops the torrent with an error for a person (or a manager such as Conduit) to act on.
+    fn fail(&mut self, err_msg: String) {
         tracing::error!(name = %self.info.name, "{err_msg}");
         let new_state = SwarmState::Error(err_msg.clone());
         let old_state = {
@@ -1039,6 +1089,10 @@ impl Torrent {
             .expect("run consumes the receiver once");
         let mut piece_write_rx = self
             .piece_write_rx
+            .take()
+            .expect("run consumes the receiver once");
+        let mut corrupt_rx = self
+            .corrupt_rx
             .take()
             .expect("run consumes the receiver once");
         let mut stop_rx = self.stop_rx.take();
@@ -1167,6 +1221,9 @@ impl Torrent {
                 }
                 Some((root, tree)) = block_tree_rx.recv() => {
                     self.on_block_tree_built(root, tree);
+                }
+                Some(index) = corrupt_rx.recv() => {
+                    self.on_corrupt_piece(index);
                 }
                 Some((index, result)) = piece_write_rx.recv() => {
                     self.on_piece_write_complete(index, result).await;
@@ -2551,6 +2608,8 @@ impl Torrent {
 
     async fn on_piece_write_succeeded(&mut self, index: u32) {
         self.picker.mark_complete(index);
+        self.piece_checks.remove(&index);
+        self.good_pieces.remove(&index);
         if self.on_piece_completed.is_none() {
             let mut bf_guard = self.bitfield.write();
             let bf =
@@ -2636,7 +2695,12 @@ impl Torrent {
             for tx in self.on_complete.drain(..) {
                 let _ = tx.send(());
             }
+        } else if self.repairing {
+            if let Some(ref tx) = self.on_repaired {
+                let _ = tx.try_send(());
+            }
         }
+        self.repairing = false;
     }
 
     /// Resolves a completed piece's bytes into disk-write jobs. Purely in-memory (plus the
@@ -2851,6 +2915,7 @@ impl Torrent {
         let handle = peer.handle.clone();
         let peer_addr = peer.peer_info.addr;
         let peer_uploaded = peer.uploaded_to.clone();
+        let mut piece_check = self.check_before_upload(index);
 
         let download_dir = self.download_dir.clone();
         for loc in &locations {
@@ -2957,6 +3022,23 @@ impl Torrent {
         // Offload disk read + throttling + piece send to non-blocking worker
         tokio::spawn(async move {
             let _slot = slot;
+            if let Some(ref mut check) = piece_check {
+                // The sender always answers; if its task died, don't guess that the piece is bad.
+                let bad = check
+                    .wait_for(Option::is_some)
+                    .await
+                    .is_ok_and(|good| *good == Some(false));
+                if bad {
+                    if supports_fast {
+                        let _ = handle.try_send(Message::RejectRequest {
+                            index,
+                            begin,
+                            length,
+                        });
+                    }
+                    return;
+                }
+            }
             if cancel.is_cancelled() {
                 return;
             }
@@ -3813,6 +3895,114 @@ impl Torrent {
         tracing::info!(name = %self.info.name, file_idx, priority, "applied file priority tier");
     }
 
+    /// Where piece `idx` is on disk. `None` if a symlink would lead outside the download folder.
+    fn piece_slices(&self, idx: u32) -> Option<PieceSlices> {
+        let locations = self.info.block_locations(idx, 0, self.info.piece_len(idx));
+        let mut slices = Vec::with_capacity(locations.len());
+        for loc in locations {
+            let path = &self.info.files[loc.file].path;
+            if synapse_meta::is_padding_file(path, None) {
+                slices.push((None, loc.piece_range));
+                continue;
+            }
+            crate::fs::verify_no_symlinks_under(&self.download_dir, path).ok()?;
+            let normal_path = self.download_dir.join(path);
+            let mut cursor = loc.piece_range.start;
+            for (path, offset, len) in self.part_file.resolve_read_ranges(
+                loc.file,
+                loc.file_offset,
+                loc.piece_range.len(),
+                &normal_path,
+            ) {
+                let job = ReadJob {
+                    path: Arc::new(path),
+                    offset,
+                    len,
+                };
+                slices.push((Some(job), cursor..cursor + len));
+                cursor += len;
+            }
+        }
+        Some(slices)
+    }
+
+    /// Has a piece tested before its first upload since this torrent became active. `None` once
+    /// it passed. A piece that can't be read or has no known hash isn't called corrupt.
+    fn check_before_upload(&mut self, index: u32) -> Option<PieceCheck> {
+        if self.good_pieces.contains(&index) {
+            return None;
+        }
+        if let Some(check) = self.piece_checks.get(&index) {
+            if *check.borrow() != Some(true) {
+                return Some(check.clone());
+            }
+            self.piece_checks.remove(&index);
+            self.good_pieces.insert(index);
+            return None;
+        }
+        let slices = self.piece_slices(index)?;
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        self.piece_checks.insert(index, rx.clone());
+
+        let info = self.info.clone();
+        let disk = self.disk.clone();
+        let store = self.session_store.clone();
+        let corrupt = self.corrupt_tx.clone();
+        let v1 = info
+            .piece_hash(index)
+            .or_else(|| self.merkle_hashes.get(&index).copied());
+        let v2 = info
+            .piece_hash_v2(index)
+            .or_else(|| self.piece_hash_v2_from_dynamic(index));
+        tokio::spawn(async move {
+            let permit = UPLOAD_CHECKS.acquire().await;
+            let good = match read_piece(&disk, slices, info.piece_len(index) as usize).await {
+                Some(data) => tokio::task::spawn_blocking(move || {
+                    // A seed's v1 hashes are dropped from memory; the saved torrent has them.
+                    let v1 = v1.or_else(|| {
+                        if v2.is_some() {
+                            return None;
+                        }
+                        let bytes = store?.load_metadata(&info.hash).ok()??;
+                        Info::from_persisted_bencode(&bytes).ok()?.piece_hash(index)
+                    });
+                    match (v1, v2) {
+                        (Some(expected), _) => <[u8; 20]>::from(Sha1::digest(&data)) == expected,
+                        (None, Some(expected)) => {
+                            info.compute_piece_hash_v2(index, &data) == expected
+                        }
+                        (None, None) => true,
+                    }
+                })
+                .await
+                .unwrap_or(true),
+                None => true,
+            };
+            drop(permit);
+            let _ = tx.send(Some(good));
+            if !good {
+                let _ = corrupt.send(index).await;
+            }
+        });
+        Some(rx)
+    }
+
+    /// A piece that was fine when it was written no longer is. A recheck finds all such pieces
+    /// and downloads them again.
+    fn on_corrupt_piece(&mut self, index: u32) {
+        // Rechecked, moved or replaced since the test: that result says nothing any more.
+        let still_bad = self
+            .piece_checks
+            .get(&index)
+            .is_some_and(|c| *c.borrow() == Some(false));
+        if !still_bad || matches!(self.stats.read().state, SwarmState::Error(_)) {
+            return;
+        }
+        self.fail(format!(
+            "Piece #{index} is corrupt on disk. Recheck the torrent to download it again."
+        ));
+    }
+
     /// Re-verifies every piece already on disk against the torrent's real hashes and rebuilds
     /// picker/bitfield state to match — previously `recheck` just flipped the reported state
     /// to `Checking` for cosmetic effect and never actually looked at the files on disk.
@@ -3847,46 +4037,10 @@ impl Torrent {
             let info = self.info.clone();
             let disk = self.disk.clone();
             let piece_len = info.piece_len(idx);
-            let locations = info.block_locations(idx, 0, piece_len);
-
-            let mut read_slices = Vec::with_capacity(locations.len());
-            let mut symlink_blocked = false;
-            for loc in locations {
-                if synapse_meta::is_padding_file(&info.files[loc.file].path, None) {
-                    read_slices.push((None, loc.piece_range));
-                } else if crate::fs::verify_no_symlinks_under(
-                    &self.download_dir,
-                    &info.files[loc.file].path,
-                )
-                .is_err()
-                {
-                    symlink_blocked = true;
-                    break;
-                } else {
-                    let normal_path = self.download_dir.join(&info.files[loc.file].path);
-                    let mut piece_cursor = loc.piece_range.start;
-                    for (target_path, target_offset, sub_len) in self.part_file.resolve_read_ranges(
-                        loc.file,
-                        loc.file_offset,
-                        loc.piece_range.len(),
-                        &normal_path,
-                    ) {
-                        read_slices.push((
-                            Some(ReadJob {
-                                path: Arc::new(target_path),
-                                offset: target_offset,
-                                len: sub_len,
-                            }),
-                            piece_cursor..piece_cursor + sub_len,
-                        ));
-                        piece_cursor += sub_len;
-                    }
-                }
-            }
-            if symlink_blocked {
+            let Some(read_slices) = self.piece_slices(idx) else {
                 results.push((idx, false, None));
                 continue;
-            }
+            };
 
             let expected_v1 = info
                 .piece_hash(idx)
@@ -3897,23 +4051,9 @@ impl Torrent {
                 .or_else(|| self.piece_hash_v2_from_dynamic(idx));
 
             join_set.spawn(async move {
-                let mut buf = vec![0u8; piece_len as usize];
-                let mut read_ok = true;
-                for (job_opt, range) in read_slices {
-                    if let Some(job) = job_opt {
-                        match disk.read(job).await {
-                            Ok(data) if data.len() == range.len() => {
-                                buf[range].copy_from_slice(&data);
-                            }
-                            Ok(_) | Err(_) => {
-                                read_ok = false;
-                                break;
-                            }
-                        }
-                    } else {
-                        buf[range].fill(0);
-                    }
-                }
+                let data = read_piece(&disk, read_slices, piece_len as usize).await;
+                let read_ok = data.is_some();
+                let buf = data.unwrap_or_default();
 
                 // Offload SHA-1/SHA-256 verification to the blocking pool so large piece
                 // rechecks never stall Tokio async worker threads.
@@ -3978,6 +4118,10 @@ impl Torrent {
                 self.broadcast_dont_have(idx);
             }
         }
+
+        self.piece_checks.clear();
+        self.good_pieces.clear();
+        self.repairing |= was_complete_before && !self.picker.is_complete();
 
         // Every in-flight request/partial-piece buffer refers to pre-recheck state; discard
         // it all and let peers get fresh requests next tick.
@@ -4225,6 +4369,8 @@ impl Torrent {
 
         self.part_file.relocate_to_dir(&new_dir);
         self.verified_serve_files.clear();
+        self.piece_checks.clear();
+        self.good_pieces.clear();
         self.download_dir = new_dir.clone();
         self.stats.write().download_dir = new_dir.to_string_lossy().to_string();
         if let Some(ref dirty) = self.dirty_flag {
@@ -5449,6 +5595,86 @@ mod tests {
             );
             assert_eq!(sent.iter().any(|m| matches!(m, Message::HaveNone)), fast);
             assert!(sent.iter().any(|m| matches!(m, Message::Extension { .. })));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_piece_that_went_bad_on_disk_is_never_sent_and_a_recheck_repairs_it() {
+        for evicted in [false, true] {
+            let data = vec![0x5Eu8; 16_384];
+            let info = Arc::new(single_piece_info(&data));
+            let tmp = tempfile::tempdir().unwrap();
+            let file = tmp.path().join("write_offload_test").join("file.bin");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let mut damaged = data.clone();
+            damaged[9000..9100].fill(0);
+            std::fs::write(&file, &damaged).unwrap();
+
+            let disk = Arc::new(DiskEngine::new_blocking(1024 * 1024));
+            let config = test_config(info.clone(), tmp.path().to_path_buf(), disk);
+            let stats = config.stats.clone();
+            let mut have = Bitfield::new(1);
+            have.set(0);
+            let mut torrent = Torrent::new(config, Some(&have));
+            let (repaired_tx, mut repaired_rx) = mpsc::channel(1);
+            torrent.set_on_repaired(repaired_tx);
+            if evicted {
+                // Without the hash (and no saved torrent to get it from) nothing can be said.
+                info.evict_piece_hashes();
+            }
+
+            let (tx, mut rx) = mpsc::channel(32);
+            let addr = "127.0.0.1:6893".parse().unwrap();
+            let pinfo = PeerInfo {
+                info_hash: info.hash,
+                addr,
+                peer_id: [0x35; 20],
+                is_encrypted: false,
+                local_addr: None,
+                is_outbound: false,
+                reserved: [0, 0, 0, 0, 0, 0x10, 0, 0x04],
+                is_utp: false,
+            };
+            torrent
+                .on_connected(PeerHandle::new_for_test(12, addr, tx), pinfo)
+                .await;
+            torrent.peers.get_mut(&12).unwrap().am_choking = false;
+            while rx.try_recv().is_ok() {}
+            let request = Message::Request {
+                index: 0,
+                begin: 0,
+                length: 1024,
+            };
+            torrent.on_message(12, request).await;
+            let answer = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("an answer")
+                .expect("still connected");
+            if evicted {
+                assert!(matches!(answer, Message::Piece { .. }), "{answer:?}");
+                continue;
+            }
+            assert!(
+                matches!(answer, Message::RejectRequest { index: 0, .. }),
+                "{answer:?}"
+            );
+            let index = torrent.corrupt_rx.as_mut().unwrap().recv().await.unwrap();
+            torrent.on_corrupt_piece(index);
+            let state = stats.read().state.clone();
+            assert!(
+                matches!(&state, SwarmState::Error(m) if m.contains("Piece #0 is corrupt")),
+                "{state:?}"
+            );
+
+            // The recheck clears the error, and the piece is wanted again.
+            torrent.handle_recheck().await;
+            assert_eq!(stats.read().state, SwarmState::Downloading);
+            assert!(!torrent.picker.have(0));
+            assert!(repaired_rx.try_recv().is_err());
+            std::fs::write(&file, &data).unwrap();
+            torrent.on_piece_write_succeeded(0).await;
+            assert_eq!(stats.read().state, SwarmState::Seeding);
+            assert!(repaired_rx.try_recv().is_ok(), "the good data is filed");
         }
     }
 

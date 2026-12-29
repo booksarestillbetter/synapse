@@ -159,6 +159,8 @@ Synapse replaces traditional flat-file JSON session directories with an embedded
 - **Cross-Platform POSIX Fallback**: Threadpool-backed non-blocking file access for macOS, BSD, and platforms without `io_uring`.
 - **File Descriptor LRU Cache**: Automatically bounds open file handles (`max_open_files = 500`) to prevent running into OS limits.
 
+- **Damage Detection Before Upload (`synapse-engine::torrent`)**: Pieces are verified when they are written, but a disk can lose data later. The first request for a piece since the torrent became active reads it in full and checks its hash (v1, merkle or v2) while the request waits; later requests for a good piece cost nothing extra. At most 4 pieces are tested at once across all torrents. A seed's hashes aren't kept in RAM, so the one needed is read from the session store. A bad piece is rejected and puts the torrent in the error state (`Piece #N is corrupt on disk…`) until it is rechecked. A piece that can't be read, or whose hash isn't known, is not called corrupt.
+
 ### 3.5 Privacy & Private Tracker Compliance (BEP 27)
 - **Strict Isolation**: Swarms flagged with `info.private = 1` permanently and unconditionally disable DHT announces, PEX peer sharing, and LSD multicasting.
 - **Passkey Redaction**: Passkeys, auth tokens, and session keys are masked in all logs, error traces, and telemetry.

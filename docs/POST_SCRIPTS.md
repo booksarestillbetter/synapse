@@ -26,6 +26,9 @@ torrent completes; if it doesn't, synapse logs a warning and moves on rather tha
 torrent. It runs asynchronously and its own failure (non-zero exit, or failing to spawn at all)
 is logged but never affects the torrent itself — a completed download stays completed either way.
 
+The scripts run again if a recheck finds damaged pieces in a finished torrent and they have been downloaded again, because
+whatever they copied the first time may be damaged too. A recheck that finds nothing wrong doesn't run them.
+
 `post_script` and `copy_script` are two entirely independent slots for the *same* kind of hook,
 not a "download script" vs. "copy script" distinction — run one script that does everything, or
 split concerns across both (e.g. one script that hardlinks files into a media library and a

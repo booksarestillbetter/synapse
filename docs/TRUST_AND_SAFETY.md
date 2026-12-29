@@ -11,6 +11,7 @@ This document provides a comprehensive security, privacy, and integrity overview
    - [Why Double-Sending or Retrying Cannot Cheat](#why-double-sending-or-retrying-cannot-cheat)
    - [Tracker-Governed Intervals & Anti-Herd Jitter](#tracker-governed-intervals--anti-herd-jitter)
    - [Socket-Bound Byte Accounting](#socket-bound-byte-accounting)
+   - [Never Uploading Damaged Data](#never-uploading-damaged-data)
    - [Lifecycle Event Accuracy & Anti-Ghost Seeding](#lifecycle-event-accuracy--anti-ghost-seeding)
    - [BEP 20 Invariant Peer Identification](#bep-20-invariant-peer-identification)
 3. [Data at Rest: Encrypted Session Storage (`session.db`)](#3-data-at-rest-encrypted-session-storage-sessiondb)
@@ -76,6 +77,9 @@ Because accounting is cumulative, **double-sending is mathematically incapable o
 
 ### Socket-Bound Byte Accounting
 In Synapse (`synapse-engine::torrent`), `uploaded_bytes` is incremented **only when a block is successfully handed to the kernel TCP/uTP socket write buffer** in response to a peer's `Request` message. Synapse never estimates, inflates, or fabricates upload statistics.
+
+### Never Uploading Damaged Data
+A piece is checked against its hash before its first upload since the torrent became active. If the disk has lost or changed data since it was downloaded, Synapse refuses the request and stops the torrent with an error instead of sending bad data to peers. A recheck downloads the bad pieces again. Trackers are not sent a second `event=completed` for that.
 
 ### Lifecycle Event Accuracy & Anti-Ghost Seeding
 - **`event=started`**: Dispatched once when a torrent is initiated or unpaused.
@@ -231,6 +235,7 @@ For privacy-conscious operators, logging should be minimal, controllable, and le
 | **Telemetry / Phone Home** | **None (Zero bytes transmitted outside user control)** |
 | **Tracker Protocol Accounting** | **Monotonic cumulative counters (BEP 3/15), zero-delta duplicate safe** |
 | **Upload Byte Verification** | **Strictly bound to physical socket write calls** |
+| **Data Integrity When Seeding** | **Each piece hash-checked before its first upload; damaged data is never sent** |
 | **Peer ID Format** | **Invariant BEP 20 Azureus ID (`-SY2200-` + random CSPRNG suffix)** |
 | **Data at Rest** | **Encrypted `session.db` via ChaCha20-Poly1305 AEAD** |
 | **Key Storage** | **`0600` permission file or pure in-memory `SYNAPSE_SESSION_KEY`** |

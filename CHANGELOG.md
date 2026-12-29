@@ -3,6 +3,16 @@
 All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.5.0] - 2026-12-29
+
+### Added
+
+- **Damaged data is noticed, and never uploaded (`synapse-engine`).** Data can go bad on disk after it was downloaded and checked, for example when a network drive loses a write. Synapse used to send it to peers as it was. It now tests each piece before its first upload since the torrent became active. If one is bad, the request is refused and the torrent stops with the error "Piece #… is corrupt on disk", which Conduit 0.42 and newer repairs by itself. Without Conduit, a recheck finds every bad piece and downloads it again.
+
+### Changed
+
+- **Completion plugins run again after a repair (`synapse-engine`).** When a recheck finds bad pieces in a finished torrent and they have been downloaded again, the completion script, staging and instructions webhook run once more, so the good files can replace the ones filed before. Trackers aren't told a second time.
+
 ## [2.4.3] - 2026-12-25
 
 ### Changed

@@ -156,6 +156,7 @@ Memory (RSS) at 50,000 Torrents:
 | io_uring Disk Engine | ✅ Native Linux | ❌ No | ❌ No | ❌ No |
 | Swarm Virtualization (Hot/Warm/Cold) | ✅ 3-Tier | ❌ Monolithic | ❌ Monolithic | ❌ Monolithic |
 | Sub-50 MB Memory @ 50k Torrents | ✅ Yes (~35 MB) | ❌ No (> 1.2 GB) | ❌ No (> 1.8 GB) | ❌ No (> 2.5 GB) |
+| Detects Damaged Data Before Uploading | ✅ Yes | ✅ Yes | ❌ No | ❌ No |
 | Encrypted State Storage | ✅ redb + AEAD | ❌ Plaintext | ❌ Plaintext | ❌ Plaintext |
 | **APIs & Integration** | | | | |
 | gRPC / Protocol Buffers | ✅ HTTP/2 gRPC | ❌ No | ❌ No | ❌ No |

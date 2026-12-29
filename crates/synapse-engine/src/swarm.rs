@@ -1770,6 +1770,7 @@ impl SwarmEngine {
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
 
         let (complete_tx, complete_rx) = oneshot::channel();
+        let (repaired_tx, mut repaired_rx) = mpsc::channel::<()>(1);
         {
             let info_clone = info.clone();
             let handle_complete = handle.clone();
@@ -1777,11 +1778,24 @@ impl SwarmEngine {
             let hash_complete = info.hash;
             let lifecycle_opt = self.lifecycle.clone();
             tokio::spawn(async move {
-                if complete_rx.await.is_ok() {
-                    *handle_complete.final_download_dir.write() = None;
+                let mut complete_rx = complete_rx;
+                let mut completed = false;
+                loop {
+                    tokio::select! {
+                        first = &mut complete_rx, if !completed => {
+                            completed = true;
+                            if first.is_err() {
+                                continue;
+                            }
+                            *handle_complete.final_download_dir.write() = None;
+                            scheduler_complete.notify_completed(&hash_complete);
+                        }
+                        // The trackers aren't told about a repair: it was completed before.
+                        Some(()) = repaired_rx.recv() => {}
+                        else => break,
+                    }
                     let completed_dir = PathBuf::from(&handle_complete.stats.read().download_dir);
-                    scheduler_complete.notify_completed(&hash_complete);
-                    if let Some(lifecycle) = lifecycle_opt {
+                    if let Some(ref lifecycle) = lifecycle_opt {
                         info!(
                             "Torrent {} completed! Triggering lifecycle dispatcher",
                             info_clone.name
@@ -1858,6 +1872,7 @@ impl SwarmEngine {
 
         let mut torrent = Torrent::new(config, have.as_ref());
         torrent.set_stop_signal(stop_rx);
+        torrent.set_on_repaired(repaired_tx);
         torrent.set_alert_category_mask(self.alert_stream.category_mask_handle());
         torrent.set_active_torrents(self.active_torrents.clone());
         torrent.set_downloading_torrents(self.downloading_torrents.clone());

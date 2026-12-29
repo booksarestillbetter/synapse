@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
+use sha1::{Digest, Sha1};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::codec::Framed;
 
@@ -59,7 +60,10 @@ fn build_test_info(name: &str, byte_seed: u8) -> Info {
     let mut info_dict = BTreeMap::new();
     info_dict.insert(b"name".to_vec(), BEncode::String(name.as_bytes().to_vec()));
     info_dict.insert(b"piece length".to_vec(), BEncode::Int(32768));
-    info_dict.insert(b"pieces".to_vec(), BEncode::String(vec![byte_seed; 20]));
+    info_dict.insert(
+        b"pieces".to_vec(),
+        BEncode::String(Sha1::digest(vec![byte_seed; 32768]).to_vec()),
+    );
     info_dict.insert(b"length".to_vec(), BEncode::Int(32768));
 
     let mut top_dict = BTreeMap::new();
